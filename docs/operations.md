@@ -211,3 +211,36 @@ ports only, no mock backend.
   registration disabled.
 - Cleanup PASS: qualification containers and network removed, GPU back to
   7 MiB, Akho gateway 200, Ollama idle.
+
+## Stage 6 deployment hardening, 2026-12-30
+
+- Static checks PASS through scripts/verify-deployment.sh: loopback
+  management bind, pinned LlamaRack digest, command registration disabled,
+  concurrency cap present, no-new-privileges, no downstream MCP or
+  spawn_agent_task config, no public port mapping, no secret values in
+  example config.
+- Swarm container drops all Linux capabilities. Both services set
+  no-new-privileges. Dashboard stays disabled because -ui is never passed.
+- Review fix 2026-12-30: merged current devel so the Stage 3
+  -allow-agent-tasks=false patch is preserved. scripts/test-tool-exposure.sh
+  builds and runs the swarm image isolated and asserts actual MCP
+  tools/list exposure. Restart smoke found the swarm daemon lock file
+  persisting in the container layer and blocking restart; compose sets
+  HOME=/tmp with tmpfs /tmp so the lock is ephemeral while scratch stays on /data.
+
+## Swarm state and restart behavior
+
+Only the daemon lock is runtime state. Compose passes
+`-lock-path /tmp/daemon.lock` and mounts `/tmp` as tmpfs, so a stale lock
+cannot survive container restart or recreate. HOME is `/data/home`, on the
+persistent `data/swarm` bind mount. Scratch, discovered hosts, registered
+downstream MCP servers, and the daemon log use explicit persistent paths:
+`/data/scratch.db`, `/data/hosts.db`, `/data/mcp-servers.db`, and
+`/data/daemon.log`. Task and session registries remain in memory and are
+empty after restart. The authenticated `/admin/health` healthcheck reads
+`LOCAL_SWARM_API_KEY` from the container environment; the rendered Compose
+healthcheck contains the variable reference, not its value.
+
+Issue #5 remains open. Live restart, scratch persistence across recreate,
+and failure reporting still require demonstration on the target deployment;
+static and isolated checks do not close those gates.
