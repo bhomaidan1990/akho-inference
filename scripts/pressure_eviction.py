@@ -229,8 +229,19 @@ class Client:
     def instance_state(self, slug):
         url = self.status_template.format(slug=urllib.parse.quote(slug, safe=""))
         result = self.request("GET", url, self.management_key)
-        state = extract_state(result.get("body"), slug) if result["ok"] else None
-        cause = extract_cause(result.get("body"), slug) if result["ok"] else None
+        body = result.get("body") if result["ok"] else None
+        state = extract_state(body, slug)
+        cause = extract_cause(body, slug)
+        if state is None and isinstance(body, dict) and body.get("slug") == slug and body.get("id"):
+            runtime = self.request("GET", url.rstrip("/") + "/runtime", self.management_key)
+            runtime_body = runtime.get("body") if runtime["ok"] else None
+            if isinstance(runtime_body, dict) and runtime_body.get("instance_id") == body["id"]:
+                merged = dict(body)
+                merged.update(runtime_body)
+                merged["slug"] = slug
+                state = extract_state(merged, slug)
+                cause = extract_cause(merged, slug)
+                result = runtime
         detail = {k: v for k, v in result.items() if k != "body"}
         detail.update({"matched_slug": slug if state is not None else None, "cause": cause})
         return state, detail

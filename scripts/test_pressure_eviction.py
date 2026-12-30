@@ -41,11 +41,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"data": [{"id": "victim"}, {"id": "pressure"}]})
         elif self.path in ("/api/instances/victim", "/api/instances/pressure"):
             slug = self.path.rsplit("/", 1)[1]
+            self.send_json({"id": slug + "-id", "slug": slug})
+        elif self.path in ("/api/instances/victim/runtime", "/api/instances/pressure/runtime"):
+            slug = self.path.split("/")[3]
             if slug == "victim" and Handler.pressure_seen and Handler.active_done and not Handler.reloaded:
                 Handler.victim_state = "EVICTED"
             state = Handler.victim_state if slug == "victim" else Handler.pressure_state
             cause = "resource pressure capacity" if slug == "victim" and state == "EVICTED" else None
-            self.send_json({"slug": slug, "runtime": {"state": state, "eviction_reason": cause}})
+            self.send_json({"instance_id": slug + "-id", "state": state, "eviction_reason": cause})
         else:
             self.send_json({"error": "not found"}, 404)
 
