@@ -10,6 +10,7 @@ check 'sha256:eea4d16c' "LlamaRack image pinned by digest"
 check 'allow-command-registration=false' "swarm command registration disabled"
 check 'allow-agent-tasks=false' "autonomous agent tasks disabled"
 if grep -q allow-agent-tasks Dockerfile.local-swarm-mcp && test -f patches/local-swarm-mcp-allow-agent-tasks.patch; then echo "PASS allow-agent-tasks patch applied in image build"; else echo "FAIL allow-agent-tasks patch missing"; fail=1; fi
+check 'HOME: /tmp' "swarm lock file on tmpfs home, restart safe"
 check 'max-concurrent-per-backend' "swarm concurrency cap configured"
 check 'no-new-privileges' "no-new-privileges set"
 if grep -q 'spawn_agent_task\|mcp_servers' docker-compose.yml config/local-swarm/config.example.yaml; then
