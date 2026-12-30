@@ -14,7 +14,8 @@ import urllib.request
 from datetime import datetime, timezone
 
 READY = {"READY", "RUNNING", "LOADED", "ACTIVE"}
-EVICTED = {"UNLOADED", "EVICTED"}
+EVICTED = {"EVICTED"}
+UNLOADED = {"UNLOADED", "EVICTED", "STOPPED", "IDLE"}
 
 
 def now():
@@ -49,8 +50,7 @@ def extract_instance(payload, slug):
     matches = []
     def walk(value):
         if isinstance(value, dict):
-            identity = [value.get(k) for k in ("slug", "id", "name", "model")]
-            if slug in identity:
+            if value.get("slug") == slug:
                 matches.append(value)
             for child in value.values():
                 walk(child)
@@ -95,7 +95,20 @@ def cause_proves_pressure(cause):
     if not cause:
         return False
     lowered = cause.lower()
-    return any(word in lowered for word in ("pressure", "evict", "resource", "capacity", "vram", "memory"))
+    if any(word in lowered for word in ("idle", "manual", "stop", "shutdown", "timeout")):
+        return False
+    resource = any(word in lowered for word in ("pressure", "capacity", "vram", "resource", "memory"))
+    eviction = any(word in lowered for word in ("evict", "pressure", "capacity"))
+    return resource and eviction
+
+def eviction_state_ok(state, cause):
+    return state == "EVICTED" and cause_proves_pressure(cause)
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def resource_snapshot():
@@ -128,11 +141,13 @@ class Client:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            with OPENER.open(req, timeout=self.timeout) as response:
                 if response_holder is not None:
                     response_holder["response"] = response
                 if stream:
                     chunks = []
+                    empty_chunks = 0
+                    error_events = 0
                     first_chunk_at = None
                     for raw in response:
                         line = raw.decode("utf-8", "replace").strip()
@@ -141,17 +156,34 @@ class Client:
                         payload = line[5:].strip()
                         if payload == "[DONE]":
                             break
+                        try:
+                            event = json.loads(payload)
+                        except Exception:
+                            error_events += 1
+                            continue
+                        choices = event.get("choices") if isinstance(event, dict) else None
+                        delta = choices[0].get("delta") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+                        content = delta.get("content") if isinstance(delta, dict) else None
+                        if not isinstance(event, dict) or event.get("error"):
+                            error_events += 1
+                            continue
+                        if not isinstance(content, str) or not content:
+                            empty_chunks += 1
+                            continue
                         if first_chunk_at is None:
                             first_chunk_at = time.monotonic() - started
                             if on_first_chunk:
                                 on_first_chunk(first_chunk_at)
-                        chunks.append(payload)
+                        chunks.append(content)
                     return {
-                        "ok": True,
+                        "ok": bool(chunks) and error_events == 0,
                         "status": response.status,
                         "seconds": time.monotonic() - started,
                         "first_chunk_seconds": first_chunk_at,
                         "chunks": len(chunks),
+                        "content_chunks": len(chunks),
+                        "empty_chunks": empty_chunks,
+                        "error_events": error_events,
                     }
                 raw = response.read()
                 parsed = json.loads(raw) if raw else {}
@@ -318,15 +350,15 @@ def run(args):
         if desired in READY and current not in READY:
             result = client.chat(slug, "Reply with the single word: ready")
             event("cleanup_reload", {"slug": slug, "result": public_result(result)})
-        elif desired in EVICTED and current not in EVICTED:
+        elif desired in UNLOADED and current not in UNLOADED:
             result = client.stop_instance(slug)
             event("cleanup_stop", {"slug": slug, "result": result})
-        elif desired not in READY and desired not in EVICTED:
+        elif desired not in READY and desired not in UNLOADED:
             event("cleanup_unknown_initial_state", {"slug": slug, "desired": desired})
             return False
         restored, detail = client.instance_state(slug)
         event("cleanup_state_after_restore", {"slug": slug, "state": restored, "desired": desired, "request": detail})
-        return (restored in READY) if desired in READY else (restored in EVICTED)
+        return (restored in READY) if desired in READY else (restored in UNLOADED)
 
     def cleanup():
         nonlocal cleanup_done
@@ -349,6 +381,10 @@ def run(args):
         evidence["finished_at"] = now()
         return evidence, 0 if passed else 1
 
+    capacity_proof = args.capacity_instances == 1 or (
+        args.vram_budget_mib and args.victim_vram_mib and args.pressure_vram_mib
+        and args.vram_budget_mib < args.victim_vram_mib + args.pressure_vram_mib)
+    check("capacity_pressure_configured", bool(capacity_proof))
     evidence["resources"]["before"] = resource_snapshot()
     health = client.request("GET", args.base_url.rstrip("/") + "/health")
     event("health", public_result(health))
@@ -397,11 +433,20 @@ def run(args):
         return finish(1)
     if args.active_lead_seconds:
         time.sleep(args.active_lead_seconds)
+    pre_state, pre_detail = client.instance_state(args.victim)
+    event("victim_state_immediately_before_pressure", {"state": pre_state, "request": pre_detail})
+    check("victim_ready_immediately_before_pressure", pre_state in READY)
+    if pre_state not in READY:
+        return finish(1)
     evidence["resources"]["active_before_pressure"] = resource_snapshot()
     event("active_first_chunk", {"victim": args.victim, "active_before_pressure": thread.is_alive()})
     if not check("active_first_chunk_before_pressure", thread.is_alive()):
         return finish(1)
+    pressure_started = time.monotonic()
     pressure = client.chat(args.pressure, "Reply with the single word: pressure")
+    pressure_finished = time.monotonic()
+    evidence["timing"] = {"pressure_started_monotonic": pressure_started,
+                          "pressure_seconds": pressure_finished - pressure_started}
     event("pressure_chat", public_result(pressure))
     evidence["resources"]["after_pressure"] = resource_snapshot()
     thread.join(timeout=args.timeout)
@@ -418,6 +463,9 @@ def run(args):
     check("active_request_protected", bool(active_result.get("ok")) and active_result.get("chunks", 0) > 0
           and active_result.get("first_chunk_seconds") is not None)
     check("pressure_request_succeeded", pressure["ok"])
+    pressure_state, pressure_detail = client.instance_state(args.pressure)
+    event("pressure_state_after_request", {"state": pressure_state, "request": pressure_detail})
+    check("pressure_instance_ready_exact_slug", pressure_state in READY)
 
     deadline = time.monotonic() + args.eviction_timeout
     evicted_state = None
@@ -426,14 +474,23 @@ def run(args):
         evicted_state, status_result = client.instance_state(args.victim)
         eviction_cause = status_result.get("cause")
         event("victim_state_poll", {"state": evicted_state, "cause": eviction_cause, "request": status_result})
-        if evicted_state in EVICTED:
+        if evicted_state == "EVICTED":
+            evidence["timing"]["eviction_observed_after_pressure_seconds"] = time.monotonic() - pressure_started
+            evidence["timing"]["eviction_observed_after_pressure_finished_seconds"] = time.monotonic() - pressure_finished
             break
         time.sleep(args.poll_interval)
     evidence["resources"]["after_eviction_poll"] = resource_snapshot()
-    check("victim_evicted_under_pressure", evicted_state in EVICTED)
+    check("victim_evicted_under_pressure", evicted_state == "EVICTED")
     check("victim_eviction_cause_evidence", cause_proves_pressure(eviction_cause))
+    check("victim_eviction_strict_state_and_cause", eviction_state_ok(evicted_state, eviction_cause))
+    vram_points = [evidence["resources"].get(name, {}).get("vram_used_mib")
+                   for name in ("before", "victim_ready", "active_before_pressure",
+                                "after_pressure", "after_eviction_poll")]
+    check("vram_evidence_recorded", all(isinstance(value, int) for value in vram_points))
 
+    reload_started = time.monotonic()
     reload_result = client.chat(args.victim, "Reply with the single word: reloaded")
+    evidence["timing"]["victim_reload_seconds"] = time.monotonic() - reload_started
     event("victim_reload", public_result(reload_result))
     reload_state, status_result = client.instance_state(args.victim)
     event("victim_state_after_reload", {"state": reload_state, "request": status_result})

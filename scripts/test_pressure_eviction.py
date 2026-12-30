@@ -10,6 +10,7 @@ import pressure_eviction
 
 
 class Handler(BaseHTTPRequestHandler):
+    hits = []
     victim_state = "UNLOADED"
     pressure_state = "UNLOADED"
     active_done = False
@@ -28,6 +29,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        Handler.hits.append((self.path, self.headers.get("Authorization")))
+        if self.path in ("/redirect-public", "/redirect-private", "/redirect-downgrade"):
+            target = {"/redirect-public": "https://8.8.8.8/api/instances/victim",
+                      "/redirect-private": f"http://127.0.0.1:{self.server.server_port}/target",
+                      "/redirect-downgrade": "http://127.0.0.1:9/api/instances/victim"}[self.path]
+            self.send_response(302); self.send_header("Location", target); self.end_headers(); return
         if self.path == "/health":
             self.send_json({"status": "ok"})
         elif self.path == "/v1/models":
@@ -86,7 +93,15 @@ class PressureEvictionTest(unittest.TestCase):
         self.assertIsNone(pressure_eviction.extract_state(payload, "missing"))
         self.assertIsNone(pressure_eviction.extract_state({"state": "READY"}, "a"))
         self.assertFalse(pressure_eviction.cause_proves_pressure("idle timeout"))
+        self.assertFalse(pressure_eviction.cause_proves_pressure("manual stop for capacity"))
         self.assertTrue(pressure_eviction.cause_proves_pressure("VRAM pressure"))
+        self.assertFalse(pressure_eviction.eviction_state_ok("UNLOADED", "resource pressure capacity"))
+        self.assertFalse(pressure_eviction.eviction_state_ok("IDLE", "resource pressure capacity"))
+        self.assertFalse(pressure_eviction.eviction_state_ok("EVICTED", "idle timeout"))
+        self.assertTrue(pressure_eviction.eviction_state_ok("EVICTED", "resource pressure capacity"))
+        self.assertIsNone(pressure_eviction.extract_state({"model": "a", "state": "READY"}, "a"))
+        self.assertIsNone(pressure_eviction.extract_state(
+            {"instances": [{"slug": "a", "state": "READY"}, {"slug": "a", "state": "EVICTED"}]}, "a"))
 
     def test_private_host_guard(self):
         self.assertTrue(pressure_eviction.is_private_host("127.0.0.1"))
@@ -97,6 +112,22 @@ class PressureEvictionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pressure_eviction.validate_private_url("http://127.0.0.1/api/{slug}?x=1", "status", True)
 
+    def test_redirects_never_followed_with_credentials(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            client = pressure_eviction.Client(
+                f"http://127.0.0.1:{server.server_port}", "inference-test", "management-test",
+                f"http://127.0.0.1:{server.server_port}/api/instances/{{slug}}", 5)
+            for path in ("/redirect-public", "/redirect-private", "/redirect-downgrade"):
+                Handler.hits.clear()
+                result = client.request("GET", f"http://127.0.0.1:{server.server_port}{path}", "management-test")
+                self.assertEqual(result["status"], 302)
+                self.assertFalse(result["ok"])
+                self.assertEqual(len(Handler.hits), 1)
+                self.assertNotIn("/target", [hit for hit, _ in Handler.hits])
+        finally:
+            server.shutdown(); server.server_close()
     def test_mock_eviction_flow(self):
         Handler.victim_state = "UNLOADED"
         Handler.pressure_state = "UNLOADED"
@@ -131,7 +162,13 @@ class PressureEvictionTest(unittest.TestCase):
                 confirm_pressure=True,
                 dry_run=False,
             )
-            evidence, code = pressure_eviction.run(args)
+            original_snapshot = pressure_eviction.resource_snapshot
+            pressure_eviction.resource_snapshot = lambda: {"gpu": "mock", "vram_used_mib": 900,
+                "vram_total_mib": 8192, "utilization_percent": 10}
+            try:
+                evidence, code = pressure_eviction.run(args)
+            finally:
+                pressure_eviction.resource_snapshot = original_snapshot
             self.assertEqual(code, 0, evidence)
             self.assertEqual(evidence["result"], "PASS")
             self.assertNotIn("inference-test", json.dumps(evidence))
@@ -142,6 +179,11 @@ class PressureEvictionTest(unittest.TestCase):
             self.assertEqual(Handler.victim_state, "UNLOADED")
             self.assertEqual(Handler.pressure_state, "UNLOADED")
             self.assertIn("after_eviction_poll", evidence["resources"])
+            self.assertEqual(evidence["checks"]["victim_eviction_strict_state_and_cause"], "PASS")
+            self.assertEqual(evidence["checks"]["vram_evidence_recorded"], "PASS")
+            self.assertEqual(evidence["checks"]["pressure_instance_ready_exact_slug"], "PASS")
+            self.assertIn("eviction_observed_after_pressure_seconds", evidence["timing"])
+            self.assertIn("victim_reload_seconds", evidence["timing"])
         finally:
             server.shutdown()
             server.server_close()

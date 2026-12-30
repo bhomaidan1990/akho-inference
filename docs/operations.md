@@ -259,11 +259,9 @@ python3 scripts/pressure_eviction.py --confirm-pressure \
 PASS requires all of: private base, status, and stop URLs so credentials
 never go to public hosts, both Instances discovered, exact slug state
 matches with no fallback, victim warm and READY, active streaming victim
-first chunk proven before pressure, active request completes, pressure
+first non-empty content chunk proven before pressure, victim READY immediately before pressure, pressure Instance READY by exact slug, active request completes, pressure
 request succeeds, victim state becomes strictly UNLOADED or EVICTED with
-cause evidence naming pressure, resource, capacity, VRAM, memory, or
-eviction, victim reloads to READY, and cleanup restores both Instances to
-their initial states. STOPPED and IDLE do not prove eviction. Evidence
+exact victim slug in strict EVICTED state, cause evidence naming resource pressure, capacity, VRAM or memory eviction without idle, manual stop or timeout, pressure and eviction timing, VRAM snapshots before, victim ready, active, after pressure and after eviction, victim reload timing to READY, and cleanup restores both Instances to their initial states. UNLOADED, STOPPED and IDLE do not prove eviction. Redirects are never followed, so inference and management keys cannot cross origin, host or scheme downgrade. Evidence
 records priority, VRAM budget or capacity, and GPU resource snapshots.
 Anything else is FAIL. Mock and dry-run results are not live proof. Record
 the JSON evidence, exact Instance settings, and cleanup state in issue #3.
