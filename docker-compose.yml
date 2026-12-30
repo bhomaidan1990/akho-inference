@@ -33,6 +33,8 @@ services:
       retries: 12
       start_period: 20s
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     networks:
       - akho-inference
 
@@ -70,6 +72,10 @@ services:
     depends_on:
       - llamarack
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     networks:
       - akho-inference
 

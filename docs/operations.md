@@ -84,3 +84,15 @@ that task and session registries are in-memory and disappear on restart.
   gated on that qualification. No mock result is presented as real proof.
 - Issue stays open until synchronous and asynchronous delegation pass against
   the real LlamaRack backend.
+
+## Stage 6 deployment hardening, 2026-12-30
+
+- Static checks PASS through scripts/verify-deployment.sh: loopback
+  management bind, pinned LlamaRack digest, command registration disabled,
+  concurrency cap present, no-new-privileges, no downstream MCP or
+  spawn_agent_task config, no public port mapping, no secret values in
+  example config.
+- Swarm container drops all Linux capabilities. Both services set
+  no-new-privileges. Dashboard stays disabled because -ui is never passed.
+- Live restart, scratch persistence and failure smoke: NOT RUN, dependent on
+  Stage 2 and 3 live qualification. Issue stays open for that gate.
