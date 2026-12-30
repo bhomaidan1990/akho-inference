@@ -1,0 +1,8 @@
+# Example only. The compose service passes the backend through flags so the
+# inference key stays in local .env and never lands in a config file.
+# No mcp_servers section: spawn_agent_task downstream access stays disabled.
+backends:
+  - name: llamarack-local
+    base_url: http://llamarack:8000/v1
+    model: REPLACE_WITH_EXACT_LLAMARACK_INSTANCE_SLUG
+store_path: /data/scratch.db
