@@ -3,15 +3,13 @@
         "expect_contains": [
             "model"
         ],
+        "expect_regex": "(?is)\\bmodel\\b.*\\bloaded\\b.*\\bno errors\\b",
         "id": "summarize-log",
         "kind": "summarization",
         "prompt": "Summarize in two sentences: service started, model loaded in 4s, request completed, cache hit rate 80 percent, no errors."
     },
     {
-        "expect_contains": [
-            "ann",
-            "bob"
-        ],
+        "expect_regex": "(?im)^\\|\\s*name\\s*\\|\\s*score\\s*\\|.*^\\|\\s*ann\\s*\\|\\s*3\\s*\\|.*^\\|\\s*bob\\s*\\|\\s*5\\s*\\|",
         "id": "format-table",
         "kind": "formatting",
         "prompt": "Format as a markdown table with columns name and score: ann 3, bob 5."
@@ -30,9 +28,7 @@
         "prompt": "Return only JSON with keys city and temp from: Berlin is 21 degrees."
     },
     {
-        "expect_contains": [
-            "bug"
-        ],
+        "expect_exact": "bug",
         "id": "classify",
         "kind": "classification",
         "prompt": "Classify as bug, feature, or docs: the login button crashes the app. Reply with one word."
@@ -47,10 +43,6 @@
         "prompt": "Rewrite in uppercase exactly: local inference works"
     },
     {
-        "expect_contains": [
-            "8090",
-            "11434"
-        ],
         "expect_json_array": [
             8090,
             8888,
@@ -61,17 +53,13 @@
         "prompt": "Return only a JSON array of the numbers in: ports 8090, 8888 and 11434 are used."
     },
     {
-        "expect_contains": [
-            "disk"
-        ],
+        "expect_regex": "(?is)\\bdisk full\\b",
         "id": "summarize-errors",
         "kind": "summarization",
         "prompt": "In one sentence, what failed? Log: build ok, tests ok, deploy failed: disk full, retry scheduled."
     },
     {
-        "expect_contains": [
-            "high"
-        ],
+        "expect_exact": "high",
         "id": "classify-risk",
         "kind": "classification",
         "prompt": "Classify risk as low, medium, or high, one word only: deleting the production database without backup."

@@ -58,14 +58,18 @@ bounded execution only.
 ## Expanded harness coverage
 
 The ai-pc Stage 7 update expands the harness without changing the live
-results above. It now records explicit benchmark configuration, cold-first
-labeling when the caller unloads first, warm statistics, per-kind success
+results above. It now records explicit benchmark configuration, caller-asserted cold-first
+labeling when the caller unloads first, explicitly not verified by the
+harness, warm statistics, per-kind success
 and latency, mean, median, p95, maximum and standard deviation, provider
 usage, wall-clock prompt and decode token rates, streaming TTFT and chunks,
 a configurable context probe, stream cancellation with recovery, bad-model
-and bad-auth errors, concurrency 1 serialized queue completion, an
-interactive request during background generation hook, RAM and NVIDIA VRAM
-snapshots, correctness checks for exact text, JSON values and JSON arrays,
+and bad-auth errors, concurrency 1 single-request completion with no queue claim, an
+interactive overlap hook that requires a background first chunk before
+the interactive request and does not prove Akho scheduler priority, RAM and NVIDIA VRAM
+snapshots, correctness checks for exact text, word-boundary terms, exact JSON
+object keys and typed values, and typed JSON arrays; latency statistics
+include failed rows as well as passed rows,
 and machine-readable JSON plus optional CSV rows. Delegation prompt kinds
 are summarization, formatting, structured extraction, classification and
 text transformation. Model names are explicit benchmark arguments, never
@@ -73,7 +77,8 @@ hardcoded product defaults.
 
 Unit and mock-endpoint tests PASS on ai-pc. Expanded live probes are NOT
 RUN yet because the Alienware review worker owned the qualification stack
-during this update. The interactive hook measures endpoint behavior only;
+during this update. The interactive overlap hook measures endpoint behavior only and
+records whether the background stream was active;
 Akho scheduler priority remains backend Stage 6 proof, because Akho owns
 dispatch, scheduling, persistence, cancellation and result acceptance.
 

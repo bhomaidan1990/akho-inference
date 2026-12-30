@@ -1,4 +1,4 @@
-import importlib.util, json, pathlib, tempfile, threading, unittest
+import argparse, importlib.util, json, pathlib, tempfile, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPEC = importlib.util.spec_from_file_location("benchmark_run", pathlib.Path(__file__).with_name("run.py"))
@@ -42,6 +42,29 @@ class BenchmarkTest(unittest.TestCase):
         self.assertFalse(RUN.check({"expect_exact": "bug"}, "bug report"))
         result = RUN.stats([1, 2, 3, 4])
         self.assertEqual((result["count"], result["median"], result["p95"]), (4, 2.5, 4.0))
+    def test_private_host_guard_and_ranges(self):
+        for url in ("http://127.0.0.1:18888/v1", "http://10.0.0.2/v1", "http://local-swarm-mcp:8090/mcp", "https://[::1]/v1"):
+            self.assertEqual(RUN.validate_base_url(url), url)
+        for url in ("https://example.com/v1", "http://8.8.8.8/v1", "http://user:pass@127.0.0.1/v1", "http://127.0.0.1/v1?key=x"):
+            with self.assertRaises(ValueError):
+                RUN.validate_base_url(url)
+        base = dict(base_url=self.base, repeats=1, concurrency=1, max_tokens=32,
+                    temperature=0, timeout=10, context_tokens=0)
+        RUN.validate_args(argparse.Namespace(**base))
+        for field, value in (("repeats", 0), ("concurrency", 33), ("max_tokens", 0),
+                             ("temperature", 3), ("timeout", 0), ("context_tokens", 10)):
+            bad = dict(base); bad[field] = value
+            with self.assertRaises(ValueError):
+                RUN.validate_args(argparse.Namespace(**bad))
+    def test_exact_correctness_no_substring_false_positives(self):
+        self.assertFalse(RUN.check({"expect_contains": ["bug"]}, "debug"))
+        self.assertFalse(RUN.check({"expect_contains": ["ann"]}, "annual"))
+        self.assertFalse(RUN.check({"expect_json_values": {"temp": 21}}, '{"temp":21,"extra":1}'))
+        self.assertFalse(RUN.check({"expect_json_values": {"temp": 21}}, '{"temp":true}'))
+        self.assertFalse(RUN.check({"expect_json_array": [1, 2]}, '{"0":1,"1":2}'))
+        self.assertFalse(RUN.check({"expect_json_keys": ["city"]}, '["city"]'))
+        self.assertTrue(RUN.check({"expect_exact": "bug"}, "bug"))
+
     def test_mock_endpoint_probes(self):
         result = RUN.call(self.base, "mock-model", "test-key", "classify")
         self.assertEqual(result["text"], "bug")
@@ -55,17 +78,26 @@ class BenchmarkTest(unittest.TestCase):
         cases = [{"id": "classify", "kind": "classification", "prompt": "classify", "expect_exact": "bug"}]
         queue = RUN.concurrency_probe(self.base, "mock-model", "test-key", cases, 1)
         self.assertTrue(queue["rows"][0]["ok"])
-        self.assertTrue(RUN.priority_probe(self.base, "mock-model", "test-key")["interactive_ok"])
+        priority = RUN.priority_probe(self.base, "mock-model", "test-key")
+        self.assertTrue(priority["interactive_ok"])
+        self.assertTrue(priority["background_active_before_interactive"])
+        self.assertFalse(priority["proves_scheduler_priority"])
     def test_summary_and_csv(self):
         rows = [{"case": "a", "kind": "classification", "phase": "cold", "repeat": 0, "ok": True,
                  "seconds": 2.0, "usage": {"prompt_tokens": 10, "completion_tokens": 2},
                  "decode_tokens_per_second_wall": 1.0, "output_chars": 3},
                 {"case": "a", "kind": "classification", "phase": "warm", "repeat": 1, "ok": True,
                  "seconds": 1.0, "usage": {"prompt_tokens": 10, "completion_tokens": 2},
-                 "decode_tokens_per_second_wall": 2.0, "output_chars": 3}]
+                 "decode_tokens_per_second_wall": 2.0, "output_chars": 3},
+                {"case": "a", "kind": "classification", "phase": "warm", "repeat": 2, "ok": False,
+                 "seconds": 4.0, "usage": {}, "error": "boom"}]
         summary = RUN.summarize(rows)
-        self.assertEqual(summary["overall"]["success_rate"], 1.0)
-        self.assertEqual(summary["by_kind"]["classification"]["seconds"]["median"], 1.5)
+        self.assertEqual(summary["overall"]["failed"], 1)
+        self.assertEqual(summary["overall"]["seconds"]["max"], 4.0)
+        self.assertEqual(summary["overall"]["failed_seconds"]["median"], 4.0)
+        self.assertTrue(summary["cold_first_caller_asserted"])
+        self.assertFalse(summary["cold_first_verified"])
+        self.assertEqual(summary["by_kind"]["classification"]["seconds"]["median"], 2.0)
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "rows.csv"; RUN.write_csv(path, rows)
             self.assertIn("decode_tokens_per_second_wall", path.read_text())
