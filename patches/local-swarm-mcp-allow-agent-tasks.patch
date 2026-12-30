@@ -1,0 +1,70 @@
+diff --git a/cmd/local-swarm-mcp/main.go b/cmd/local-swarm-mcp/main.go
+index 6d83f75..f8bb14f 100644
+--- a/cmd/local-swarm-mcp/main.go
++++ b/cmd/local-swarm-mcp/main.go
+@@ -81,6 +81,7 @@ func run() error {
+ 	httpAddr := flag.String("http-addr", defaultHTTPAddr, `listen address when -transport=http, e.g. "127.0.0.1:8090" or "0.0.0.0:8090" (the latter requires -api-key)`)
+ 	apiKey := flag.String("api-key", "", "bearer token required of HTTP clients when -transport=http; required unless -insecure-no-auth is set")
+ 	insecureNoAuth := flag.Bool("insecure-no-auth", false, "allow -transport=http with no -api-key - only on a loopback -http-addr")
++	allowAgentTasks := flag.Bool("allow-agent-tasks", false, "offer spawn_agent_task and list_available_agent_tools; off by default so tool-using local agents stay disabled")
+ 	allowCommandRegistration := flag.Bool("allow-command-registration", false, "allow registering downstream MCP servers at runtime (register_downstream_mcp_server, POST /admin/register-mcp-server, the dashboard form) - each registration spawns an arbitrary local command")
+ 	hostStorePathFlag := flag.String("host-store-path", "", "override the discovered-hosts database file path")
+ 	pollInterval := flag.Duration("poll-interval", discovery.DefaultInterval, "how often to poll registered hosts for models")
+@@ -144,6 +145,7 @@ func run() error {
+ 		apiKey:                   *apiKey,
+ 		insecureNoAuth:           *insecureNoAuth,
+ 		allowCommandRegistration: *allowCommandRegistration,
++		allowAgentTasks:          *allowAgentTasks,
+ 		hostStorePath:            hostStorePath(*hostStorePathFlag),
+ 		mcpServerStorePath:       mcpServerStorePath(*mcpServerStorePathFlag),
+ 		logPath:                  logPath(*logPathFlag),
+@@ -194,7 +196,7 @@ func run() error {
+ 	defer downstream.Close()
+ 
+ 	mcpServer := server.NewMCPServer("local-swarm-mcp", version)
+-	registerTools(mcpServer, registry, client, scratchStore, taskRegistry, sessionRegistry, downstream)
++	registerTools(mcpServer, registry, client, scratchStore, taskRegistry, sessionRegistry, downstream, daemonCfg.allowAgentTasks)
+ 
+ 	if serving {
+ 		return serveDaemon(mcpServer, registry, downstream, scratchStore, daemonCfg)
+@@ -329,6 +331,7 @@ type daemonConfig struct {
+ 	apiKey                   string
+ 	insecureNoAuth           bool
+ 	allowCommandRegistration bool
++	allowAgentTasks          bool
+ 	hostStorePath            string
+ 	mcpServerStorePath       string
+ 	logPath                  string
+@@ -615,6 +618,7 @@ func registerTools(
+ 	taskRegistry *orchestrator.TaskRegistry,
+ 	sessionRegistry *orchestrator.SessionRegistry,
+ 	downstream *mcpdownstream.Manager,
++	allowAgentTasks bool,
+ ) {
+ 	backendTools := &tools.Backends{Registry: registry}
+ 	delegator := &tools.Delegator{Registry: registry, Client: client}
+@@ -644,8 +648,10 @@ func registerTools(
+ 	s.AddTool(tools.SessionHistoryTool(), sessionTools.SessionHistoryHandler)
+ 	s.AddTool(tools.CloseSessionTool(), sessionTools.CloseSessionHandler)
+ 	s.AddTool(tools.ListSessionsTool(), sessionTools.ListSessionsHandler)
+-	s.AddTool(tools.SpawnAgentTaskTool(), agentTools.SpawnAgentTaskHandler)
+-	s.AddTool(tools.ListAvailableAgentToolsTool(), agentTools.ListAvailableAgentToolsHandler)
++	if allowAgentTasks {
++		s.AddTool(tools.SpawnAgentTaskTool(), agentTools.SpawnAgentTaskHandler)
++		s.AddTool(tools.ListAvailableAgentToolsTool(), agentTools.ListAvailableAgentToolsHandler)
++	}
+ }
+ 
+ // usage replaces the default flag-package help output with flags grouped
+@@ -697,6 +703,11 @@ Transport:
+   -insecure-no-auth
+         allow -transport=http with no -api-key - only on a loopback -http-addr
+ 
++Agent tasks:
++  -allow-agent-tasks
++        offer spawn_agent_task and list_available_agent_tools.
++        Off by default: tool-using local agents stay disabled.
++
+ Downstream MCP servers:
+   -allow-command-registration
+         allow registering downstream MCP servers at runtime (MCP tool,
