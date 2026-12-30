@@ -54,3 +54,46 @@ belongs to backend Stage 6, and the Ollama comparison artifact was a
 thinking variant. Akho retains planning, dispatch, scheduling,
 persistence, cancellation and result acceptance; local-swarm-mcp stays
 bounded execution only.
+
+## Expanded harness coverage
+
+The ai-pc Stage 7 update expands the harness without changing the live
+results above. It now records explicit benchmark configuration, cold-first
+labeling when the caller unloads first, warm statistics, per-kind success
+and latency, mean, median, p95, maximum and standard deviation, provider
+usage, wall-clock prompt and decode token rates, streaming TTFT and chunks,
+a configurable context probe, stream cancellation with recovery, bad-model
+and bad-auth errors, concurrency 1 serialized queue completion, an
+interactive request during background generation hook, RAM and NVIDIA VRAM
+snapshots, correctness checks for exact text, JSON values and JSON arrays,
+and machine-readable JSON plus optional CSV rows. Delegation prompt kinds
+are summarization, formatting, structured extraction, classification and
+text transformation. Model names are explicit benchmark arguments, never
+hardcoded product defaults.
+
+Unit and mock-endpoint tests PASS on ai-pc. Expanded live probes are NOT
+RUN yet because the Alienware review worker owned the qualification stack
+during this update. The interactive hook measures endpoint behavior only;
+Akho scheduler priority remains backend Stage 6 proof, because Akho owns
+dispatch, scheduling, persistence, cancellation and result acceptance.
+
+Exact live commands after unloading the Instance for a cold first case and
+starting isolated loopback services:
+
+```sh
+BENCHMARK_API_KEY="$LLAMARACK_INFERENCE_KEY" python3 benchmark/run.py \
+  --base-url http://127.0.0.1:18888/v1 --model lfm2-5-gtx \
+  --label llamarack-gtx --repeats 3 --concurrency 1 --cold-first \
+  --context-tokens 3500 --out /tmp/llamarack-benchmark.json \
+  --csv-out /tmp/llamarack-benchmark.csv
+
+BENCHMARK_API_KEY=ollama python3 benchmark/run.py \
+  --base-url http://127.0.0.1:11434/v1 --model lfm2.5-thinking:latest \
+  --label ollama-gtx --repeats 3 --concurrency 1 --cold-first \
+  --context-tokens 3500 --out /tmp/ollama-benchmark.json \
+  --csv-out /tmp/ollama-benchmark.csv
+```
+
+Resource-pressure eviction remains NOT RUN with issue 3 open. Decision
+unchanged: adjust and keep evaluating, Ollama fallback retained, cloud
+providers preserved, no migration or Ollama retirement claim.

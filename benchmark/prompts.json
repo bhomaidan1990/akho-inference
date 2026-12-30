@@ -21,6 +21,10 @@
             "city",
             "temp"
         ],
+        "expect_json_values": {
+            "city": "Berlin",
+            "temp": 21
+        },
         "id": "extract-json",
         "kind": "structured-extraction",
         "prompt": "Return only JSON with keys city and temp from: Berlin is 21 degrees."
@@ -30,13 +34,14 @@
             "bug"
         ],
         "id": "classify",
-        "kind": "lightweight-analysis",
+        "kind": "classification",
         "prompt": "Classify as bug, feature, or docs: the login button crashes the app. Reply with one word."
     },
     {
         "expect_contains": [
             "LOCAL INFERENCE WORKS"
         ],
+        "expect_exact": "LOCAL INFERENCE WORKS",
         "id": "transform-case",
         "kind": "text-transformation",
         "prompt": "Rewrite in uppercase exactly: local inference works"
@@ -45,6 +50,11 @@
         "expect_contains": [
             "8090",
             "11434"
+        ],
+        "expect_json_array": [
+            8090,
+            8888,
+            11434
         ],
         "id": "extract-list",
         "kind": "structured-extraction",
@@ -63,7 +73,7 @@
             "high"
         ],
         "id": "classify-risk",
-        "kind": "lightweight-analysis",
+        "kind": "classification",
         "prompt": "Classify risk as low, medium, or high, one word only: deleting the production database without backup."
     }
 ]
