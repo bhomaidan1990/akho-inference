@@ -227,3 +227,20 @@ ports only, no mock backend.
   tools/list exposure. Restart smoke found the swarm daemon lock file
   persisting in the container layer and blocking restart; compose sets
   HOME=/tmp with tmpfs /tmp so the lock is ephemeral while scratch stays on /data.
+
+## Swarm state and restart behavior
+
+Only the daemon lock is runtime state. Compose passes
+`-lock-path /tmp/daemon.lock` and mounts `/tmp` as tmpfs, so a stale lock
+cannot survive container restart or recreate. HOME is `/data/home`, on the
+persistent `data/swarm` bind mount. Scratch, discovered hosts, registered
+downstream MCP servers, and the daemon log use explicit persistent paths:
+`/data/scratch.db`, `/data/hosts.db`, `/data/mcp-servers.db`, and
+`/data/daemon.log`. Task and session registries remain in memory and are
+empty after restart. The authenticated `/admin/health` healthcheck reads
+`LOCAL_SWARM_API_KEY` from the container environment; the rendered Compose
+healthcheck contains the variable reference, not its value.
+
+Issue #5 remains open. Live restart, scratch persistence across recreate,
+and failure reporting still require demonstration on the target deployment;
+static and isolated checks do not close those gates.

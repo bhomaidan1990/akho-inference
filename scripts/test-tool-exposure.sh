@@ -5,20 +5,21 @@
 set -eu
 cd "$(dirname "$0")/.."
 image="${LOCAL_SWARM_IMAGE:-akho-inference/local-swarm-mcp:tool-exposure-test}"
-name="akho-swarm-tool-exposure-test"
+name="akho-swarm-tool-exposure-test-$$-$(date +%s)"
 port="${LOCAL_SWARM_TEST_PORT:-18091}"
 key="tool-exposure-test-key"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   docker build -f Dockerfile.local-swarm-mcp -t "$image" .
 fi
-docker rm -f "$name" >/dev/null 2>&1 || true
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
-docker run -d --name "$name" -e HOME=/tmp --tmpfs /tmp --security-opt no-new-privileges:true \
+docker run -d --name "$name" -e HOME=/data/home --tmpfs /tmp --security-opt no-new-privileges:true \
   --cap-drop ALL -p "127.0.0.1:${port}:8090" "$image" \
   -transport http -http-addr 0.0.0.0:8090 -api-key "$key" \
   -allow-command-registration=false -allow-agent-tasks=false \
   -max-concurrent-per-backend 1 -store-path /data/scratch.db \
+  -host-store-path /data/hosts.db -mcp-server-store-path /data/mcp-servers.db \
+  -log-path /data/daemon.log -lock-path /tmp/daemon.lock \
   -backend-name llamarack-local -backend-url http://127.0.0.1:9/v1 \
   -backend-model tool-exposure-test -backend-key unused >/dev/null
 sleep 2
