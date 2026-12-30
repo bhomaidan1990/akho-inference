@@ -35,6 +35,8 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     networks:
       - akho-inference
 
@@ -44,7 +46,7 @@ services:
       dockerfile: Dockerfile.local-swarm-mcp
     image: akho-inference/local-swarm-mcp:72d8ac9
     environment:
-      HOME: /tmp
+      HOME: /data/home
       LLAMARACK_INSTANCE_SLUG: ${LLAMARACK_INSTANCE_SLUG:?set LLAMARACK_INSTANCE_SLUG in local .env after Stage 2 discovery}
       LLAMARACK_INFERENCE_API_KEY: ${LLAMARACK_INFERENCE_API_KEY:?set LLAMARACK_INFERENCE_API_KEY in local .env}
       LOCAL_SWARM_API_KEY: ${LOCAL_SWARM_API_KEY:?set LOCAL_SWARM_API_KEY in local .env}
@@ -61,6 +63,14 @@ services:
       - ${LOCAL_SWARM_MAX_CONCURRENT_PER_BACKEND:-1}
       - -store-path
       - /data/scratch.db
+      - -host-store-path
+      - /data/hosts.db
+      - -mcp-server-store-path
+      - /data/mcp-servers.db
+      - -log-path
+      - /data/daemon.log
+      - -lock-path
+      - /tmp/daemon.lock
       - -backend-name
       - llamarack-local
       - -backend-url
@@ -73,6 +83,12 @@ services:
       - ./data/swarm:/data
     depends_on:
       - llamarack
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --header=\"Authorization: Bearer $$LOCAL_SWARM_API_KEY\" http://127.0.0.1:8090/admin/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
