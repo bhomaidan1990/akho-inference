@@ -1,14 +1,21 @@
-import argparse, importlib.util, json, pathlib, tempfile, threading, unittest
+import argparse, importlib.util, json, pathlib, tempfile, threading, time, unittest, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPEC = importlib.util.spec_from_file_location("benchmark_run", pathlib.Path(__file__).with_name("run.py"))
 RUN = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(RUN)
 
 class Handler(BaseHTTPRequestHandler):
+    hits = []
     def log_message(self, *args):
         pass
     def do_POST(self):
+        Handler.hits.append((self.path, self.headers.get("Authorization")))
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if body["model"] in ("redirect-public", "redirect-private", "redirect-downgrade"):
+            target = {"redirect-public": "https://8.8.8.8/v1/chat/completions",
+                      "redirect-private": f"http://127.0.0.1:{self.server.server_port}/target",
+                      "redirect-downgrade": "http://127.0.0.1:9/v1/chat/completions"}[body["model"]]
+            self.send_response(302); self.send_header("Location", target); self.end_headers(); return
         if self.headers.get("Authorization") != "Bearer test-key":
             self.send_response(401); self.end_headers(); return
         if body["model"] == "no-such-model-benchmark":
@@ -17,6 +24,11 @@ class Handler(BaseHTTPRequestHandler):
         text = "context-ready" if "context-ready" in prompt else "alive" if "alive" in prompt else "interactive" if "interactive" in prompt else "bug"
         if body.get("stream"):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n')
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":""}}]}\n\n')
+            time.sleep(0.05)
+            if body["model"] == "stream-error":
+                self.wfile.write(b'data: {"error":{"message":"boom"}}\n\n')
             for part in ("b", "u", "g"):
                 event = {"choices": [{"delta": {"content": part}}]}
                 self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
@@ -70,10 +82,19 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(result["text"], "bug")
         self.assertGreater(result["decode_tokens_per_second_wall"], 0)
         stream = RUN.stream_probe(self.base, "mock-model", "test-key", "classify")
-        self.assertEqual(stream["chunks"], 3); self.assertIsNotNone(stream["ttft_seconds"])
-        self.assertTrue(RUN.cancel_probe(self.base, "mock-model", "test-key")["recovery_ok"])
+        self.assertEqual((stream["chunks"], stream["empty_chunks"]), (3, 2))
+        self.assertGreaterEqual(stream["ttft_seconds"], 0.04); self.assertTrue(stream["ok"])
+        bad_stream = RUN.stream_probe(self.base, "stream-error", "test-key", "classify")
+        self.assertFalse(bad_stream["ok"]); self.assertEqual(bad_stream["error_events"], 1)
+        cancel = RUN.cancel_probe(self.base, "mock-model", "test-key")
+        self.assertTrue(cancel["ok"]); self.assertTrue(cancel["client_stream_closed"])
+        self.assertFalse(cancel["server_stop_verified"]); self.assertGreaterEqual(cancel["content_chunks_before_cancel"], 3)
         self.assertTrue(RUN.context_probe(self.base, "mock-model", "test-key", 100)["ok"])
         errors = RUN.error_probe(self.base, "mock-model", "test-key")
+        self.assertTrue(errors["ok"])
+        self.assertFalse(RUN.expected_error_ok("bad_model", 500))
+        self.assertFalse(RUN.expected_error_ok("bad_auth", 302))
+        self.assertFalse(RUN.expected_error_ok("bad_auth", 404))
         self.assertEqual((errors["bad_model"]["http_status"], errors["bad_auth"]["http_status"]), (404, 401))
         cases = [{"id": "classify", "kind": "classification", "prompt": "classify", "expect_exact": "bug"}]
         queue = RUN.concurrency_probe(self.base, "mock-model", "test-key", cases, 1)
@@ -82,6 +103,14 @@ class BenchmarkTest(unittest.TestCase):
         self.assertTrue(priority["interactive_ok"])
         self.assertTrue(priority["background_active_before_interactive"])
         self.assertFalse(priority["proves_scheduler_priority"])
+    def test_redirects_never_followed_with_credentials(self):
+        for model in ("redirect-public", "redirect-private", "redirect-downgrade"):
+            Handler.hits.clear()
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                RUN.call(self.base, model, "test-key", "classify")
+            self.assertEqual(raised.exception.code, 302)
+            self.assertEqual(len(Handler.hits), 1)
+            self.assertNotIn("/target", [path for path, _ in Handler.hits])
     def test_summary_and_csv(self):
         rows = [{"case": "a", "kind": "classification", "phase": "cold", "repeat": 0, "ok": True,
                  "seconds": 2.0, "usage": {"prompt_tokens": 10, "completion_tokens": 2},

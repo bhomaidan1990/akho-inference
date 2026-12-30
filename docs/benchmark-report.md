@@ -62,10 +62,9 @@ results above. It now records explicit benchmark configuration, caller-asserted 
 labeling when the caller unloads first, explicitly not verified by the
 harness, warm statistics, per-kind success
 and latency, mean, median, p95, maximum and standard deviation, provider
-usage, wall-clock prompt and decode token rates, streaming TTFT and chunks,
-a configurable context probe, stream cancellation with recovery, bad-model
-and bad-auth errors, concurrency 1 single-request completion with no queue claim, an
-interactive overlap hook that requires a background first chunk before
+usage, wall-clock prompt and decode token rates, streaming TTFT defined as first non-empty content delta excluding headers, role and empty chunks, content and empty chunk counts, stream error and malformed event counts,
+a configurable context probe, client stream cancellation after three content chunks with close timing and recovery, without claiming direct server-side stop verification, bad-model and bad-auth errors where only the expected client-error class passes and 3xx or 5xx fails, redirects never followed so the API key cannot cross origin, host or scheme downgrade, concurrency 1 single-request completion with no queue claim, an
+interactive overlap hook that requires a background first content chunk before
 the interactive request and does not prove Akho scheduler priority, RAM and NVIDIA VRAM
 snapshots, correctness checks for exact text, word-boundary terms, exact JSON
 object keys and typed values, and typed JSON arrays; latency statistics

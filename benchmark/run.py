@@ -37,6 +37,25 @@ def payload(model, prompt, stream, max_tokens, temperature):
     return json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens, "temperature": temperature, "stream": stream}).encode()
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+def open_no_redirect(req, timeout):
+    # Redirects are never followed, so Authorization cannot cross origin,
+    # host, or a scheme downgrade. A 3xx is reported as an error probe result.
+    return OPENER.open(req, timeout=timeout)
+
+def content_delta(event):
+    choices = event.get("choices") if isinstance(event, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    delta = choices[0].get("delta")
+    content = delta.get("content") if isinstance(delta, dict) else None
+    return content if isinstance(content, str) else ""
+
 def make_request(base_url, model, api_key, prompt, stream=False, max_tokens=1024, temperature=0):
     return urllib.request.Request(base_url.rstrip("/") + "/chat/completions",
         data=payload(model, prompt, stream, max_tokens, temperature),
@@ -56,49 +75,96 @@ def rates(usage, seconds):
 def call(base_url, model, api_key, prompt, timeout=180, max_tokens=1024, temperature=0):
     start = time.perf_counter()
     req = make_request(base_url, model, api_key, prompt, False, max_tokens, temperature)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_no_redirect(req, timeout) as resp:
         data = json.loads(resp.read().decode())
     seconds = time.perf_counter() - start
+    if not isinstance(data, dict) or data.get("error"):
+        raise ValueError("endpoint returned an error payload with HTTP success")
+    choices = data.get("choices")
+    message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    text = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(text, str):
+        raise ValueError("endpoint response has no string message content")
     usage = data.get("usage") or {}
-    return {"text": data["choices"][0]["message"]["content"], "seconds": round(seconds, 3),
+    if not isinstance(usage, dict):
+        usage = {}
+    return {"text": text, "seconds": round(seconds, 3),
             "usage": usage, **rates(usage, seconds)}
 
 def stream_probe(base_url, model, api_key, prompt, timeout=180, max_tokens=1024, temperature=0):
-    start = time.perf_counter(); ttft = None; chunks = 0; chars = 0; usage = {}
+    start = time.perf_counter(); ttft = None; events = 0; content_chunks = 0
+    empty_chunks = 0; malformed_events = 0; error_events = 0; chars = 0; usage = {}; done = False
     req = make_request(base_url, model, api_key, prompt, True, max_tokens, temperature)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_no_redirect(req, timeout) as resp:
         for raw in resp:
             line = raw.decode(errors="ignore").strip()
-            if not line.startswith("data:") or "[DONE]" in line:
+            if not line.startswith("data:"):
                 continue
-            chunks += 1
+            data = line[5:].strip()
+            if data == "[DONE]":
+                done = True; continue
+            events += 1
+            try:
+                event = json.loads(data)
+            except Exception:
+                malformed_events += 1; continue
+            if not isinstance(event, dict) or event.get("error"):
+                error_events += 1; continue
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+            content = content_delta(event)
+            if not content:
+                empty_chunks += 1; continue
+            content_chunks += 1; chars += len(content)
             if ttft is None:
                 ttft = time.perf_counter() - start
-            try:
-                event = json.loads(line[5:].strip())
-                usage = event.get("usage") or usage
-                chars += len((event.get("choices") or [{}])[0].get("delta", {}).get("content") or "")
-            except Exception:
-                pass
     seconds = time.perf_counter() - start
-    return {"ttft_seconds": round(ttft, 3) if ttft is not None else None,
-            "total_seconds": round(seconds, 3), "chunks": chunks, "output_chars": chars,
-            "usage": usage, **rates(usage, seconds)}
+    ok = done and ttft is not None and chars > 0 and error_events == 0 and malformed_events == 0
+    return {"ok": ok, "ttft_seconds": round(ttft, 3) if ttft is not None else None,
+            "ttft_definition": "first non-empty content delta, excluding headers, role and empty chunks",
+            "total_seconds": round(seconds, 3), "chunks": content_chunks,
+            "content_chunks": content_chunks, "empty_chunks": empty_chunks, "events": events,
+            "malformed_events": malformed_events, "error_events": error_events, "done": done,
+            "output_chars": chars, "usage": usage, **rates(usage, seconds)}
 
 def cancel_probe(base_url, model, api_key, timeout=180, temperature=0):
     prompt = "Count slowly from 1 to 500, one number per line."
     req = make_request(base_url, model, api_key, prompt, True, 1024, temperature)
-    start = time.perf_counter(); chunks = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    start = time.perf_counter(); content_chunks = 0; empty_chunks = 0; first_content = None
+    resp = open_no_redirect(req, timeout)
+    try:
         for raw in resp:
-            if raw.decode(errors="ignore").strip().startswith("data:"):
-                chunks += 1
-                if chunks >= 3:
-                    break
-    cancelled = time.perf_counter()
+            line = raw.decode(errors="ignore").strip()
+            if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                continue
+            try:
+                event = json.loads(line[5:].strip())
+            except Exception:
+                continue
+            if not content_delta(event):
+                empty_chunks += 1; continue
+            content_chunks += 1
+            if first_content is None:
+                first_content = time.perf_counter()
+            if content_chunks >= 3:
+                break
+    finally:
+        cancel_requested = time.perf_counter(); resp.close(); close_done = time.perf_counter()
+    stream_closed = bool(getattr(resp, "closed", False))
+    recovery_started = time.perf_counter()
     recovery = call(base_url, model, api_key, "Reply exactly: alive", timeout, 32, temperature)
-    return {"chunks_before_cancel": chunks, "cancel_after_seconds": round(cancelled - start, 3),
-            "recovery_seconds": recovery["seconds"], "recovery_ok": recovery["text"].strip().lower() == "alive"}
+    recovery_ok = recovery["text"].strip().lower() == "alive"
+    ok = content_chunks >= 3 and stream_closed and recovery_ok
+    return {"ok": ok, "content_chunks_before_cancel": content_chunks,
+            "chunks_before_cancel": content_chunks, "empty_chunks_before_cancel": empty_chunks,
+            "first_content_seconds": round(first_content - start, 3) if first_content else None,
+            "cancel_requested_after_seconds": round(cancel_requested - start, 3),
+            "cancel_after_seconds": round(cancel_requested - start, 3),
+            "client_close_seconds": round(close_done - cancel_requested, 3),
+            "client_stream_closed": stream_closed, "server_stop_verified": False,
+            "note": "client stream closure and recovery are measured; server-side stop is not directly verified",
+            "recovery_started_after_cancel_seconds": round(recovery_started - cancel_requested, 3),
+            "recovery_seconds": recovery["seconds"], "recovery_ok": recovery_ok}
 
 def context_probe(base_url, model, api_key, target_tokens, timeout=180, temperature=0):
     if target_tokens <= 0:
@@ -110,6 +176,9 @@ def context_probe(base_url, model, api_key, target_tokens, timeout=180, temperat
             "ok": result["text"].strip().lower() == "context-ready",
             **{k: v for k, v in result.items() if k.endswith("_wall")}}
 
+def expected_error_ok(name, status):
+    return status in ((400, 404, 422) if name == "bad_model" else (401, 403))
+
 def error_probe(base_url, model, api_key, timeout=180):
     probes = {}
     for name, probe_model, key in (("bad_model", "no-such-model-benchmark", api_key),
@@ -118,10 +187,12 @@ def error_probe(base_url, model, api_key, timeout=180):
             call(base_url, probe_model, key, "hi", timeout, 8, 0)
             probes[name] = {"error_expected": True, "got": "success", "ok": False}
         except urllib.error.HTTPError as error:
-            probes[name] = {"error_expected": True, "http_status": error.code, "ok": error.code >= 400}
+            probes[name] = {"error_expected": True, "http_status": error.code,
+                            "ok": expected_error_ok(name, error.code),
+                            "note": "only the expected client-error class passes; 3xx and 5xx fail"}
         except Exception as error:
             probes[name] = {"error_expected": True, "error": str(error)[:200], "ok": False}
-    return probes
+    return {"ok": all(probe["ok"] for probe in probes.values()), **probes}
 
 def concurrency_probe(base_url, model, api_key, cases, parallel, timeout=180, max_tokens=1024, temperature=0):
     if not cases or not 1 <= parallel <= 32:
@@ -130,12 +201,19 @@ def concurrency_probe(base_url, model, api_key, cases, parallel, timeout=180, ma
     barrier = threading.Barrier(len(selected)); origin = time.perf_counter()
     def one(case):
         barrier.wait(timeout=10); started = time.perf_counter()
-        result = call(base_url, model, api_key, case["prompt"], timeout, max_tokens, temperature)
-        return {"case": case["id"], "start_offset_seconds": round(started - origin, 3),
-                "seconds": result["seconds"], "ok": check(case, result["text"])}
+        try:
+            result = call(base_url, model, api_key, case["prompt"], timeout, max_tokens, temperature)
+            return {"case": case["id"], "start_offset_seconds": round(started - origin, 3),
+                    "seconds": result["seconds"], "ok": check(case, result["text"])}
+        except Exception as error:
+            return {"case": case["id"], "start_offset_seconds": round(started - origin, 3),
+                    "seconds": round(time.perf_counter() - started, 3), "ok": False,
+                    "error": str(error)[:200]}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
         rows = list(pool.map(one, selected))
-    return {"parallel": len(selected), "wall_seconds": round(time.perf_counter() - origin, 3),
+    return {"ok": all(row["ok"] for row in rows), "passed": sum(row["ok"] for row in rows),
+            "failed": sum(not row["ok"] for row in rows),
+            "parallel": len(selected), "wall_seconds": round(time.perf_counter() - origin, 3),
             "rows": rows, "note": "one client request; no queue or scheduler admission is measured" if parallel == 1 else "simultaneous client requests; endpoint may serialize them, scheduler admission is not measured"}
 
 def priority_probe(base_url, model, api_key, timeout=180, temperature=0):
@@ -145,14 +223,21 @@ def priority_probe(base_url, model, api_key, timeout=180, temperature=0):
         try:
             req = make_request(base_url, model, api_key,
                 "Write a detailed numbered list from 1 to 200.", True, 1024, temperature)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_no_redirect(req, timeout) as resp:
                 for raw in resp:
                     line = raw.decode(errors="ignore").strip()
                     if not line.startswith("data:") or "[DONE]" in line:
                         continue
+                    try:
+                        event = json.loads(line[5:].strip())
+                    except Exception:
+                        continue
+                    if not content_delta(event):
+                        continue
                     chunks += 1
                     if chunks == 1:
                         result["background_first_chunk_seconds"] = round(time.perf_counter() - started, 3)
+                        result["background_first_content_seconds"] = result["background_first_chunk_seconds"]
                         active.set()
             result.update({"background_seconds": round(time.perf_counter() - started, 3),
                            "background_chunks": chunks})
@@ -164,7 +249,7 @@ def priority_probe(base_url, model, api_key, timeout=180, temperature=0):
     if not active.wait(timeout=min(timeout, 30)) or "background_first_chunk_seconds" not in result:
         return {"ok": False, "background_active_before_interactive": False,
                 "proves_scheduler_priority": False,
-                "note": "background stream did not produce a first chunk; overlap not proven",
+                "note": "background stream did not produce first content; overlap not proven",
                 "background_error": result.get("background_error")}
     interactive_started = time.perf_counter()
     interactive = call(base_url, model, api_key, "Reply exactly: interactive", timeout, 32, temperature)
@@ -181,7 +266,7 @@ def priority_probe(base_url, model, api_key, timeout=180, temperature=0):
             "background_chunks": result.get("background_chunks"),
             "wall_seconds": round(time.perf_counter() - started, 3),
             "proves_scheduler_priority": False,
-            "note": "endpoint overlap hook only; active background stream proven by first chunk, Akho scheduler priority is backend Stage 6 proof"}
+            "note": "endpoint overlap hook only; active background stream proven by first content chunk, Akho scheduler priority is backend Stage 6 proof"}
 
 def resource_snapshot():
     snap = {}
