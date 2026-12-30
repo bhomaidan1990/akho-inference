@@ -117,3 +117,38 @@ the current Alienware driver, so this PR stays draft with Refs, not Closes.
 Next step is a Belal decision: update the Alienware NVIDIA driver for CUDA
 12.8 PTX support, or qualify a different pinned LlamaRack image with an
 older CUDA toolchain. Ollama fallback remains required.
+
+## GPU rerun after driver 580 update, 2026-12-30 night
+
+Ubuntu nvidia-driver-580 580.196.11 installed and Alienware rebooted after
+other work completed. Driver 580.196.11 loaded, Akho, Penpot and Ollama
+verified healthy after reboot. Isolated qualification project reran with the
+same pinned official image, private network, loopback-only 127.0.0.1:18888,
+existing LiquidAI model and Instance lfm2-5-gtx, manual CUDA0, n-gpu-layers
+999, parallel 1, max pending 1, context 4096, autoload on, always-on off,
+eviction on, idle unload 300 seconds.
+
+- Auth and discovery PASS: unauthenticated /v1/models 401, authenticated
+  /v1/models returned lfm2-5-gtx, Instance config verified via management API.
+- Cold GPU chat PASS: ready in 24.299s including first PTX JIT, predicted
+  130.7 tok/s. llama-server used 908 MiB VRAM, total 917 MiB used.
+- Warm GPU chat PASS: 4 in 0.035s, prompt 955 tok/s, predicted 132 tok/s.
+- Streaming PASS: 16 chunks, DONE received, predicted 140 tok/s.
+- Errors PASS: bad model 404 model_not_found, bad auth 401 invalid_api_key.
+- Cancellation PASS: client abort after 3 chunks, next chat Alive in 0.038s.
+- Unload PASS: stop 204, runtime UNLOADED, VRAM back to 7 MiB used.
+- Reload PASS: autoload chat reloaded in 1.263s, shared request shared in
+  0.030s at 144 tok/s predicted, runtime READY.
+- Context probe PASS: 3513 prompt tokens served within configured 4096
+  context, prompt 1307ms.
+- Idle unload PASS: loaded at 917 MiB, still READY at 300s, UNLOADED by
+  330s, VRAM back to 7 MiB used.
+- NOT RUN: resource-pressure eviction and active inference under pressure.
+  No second model was loaded to force eviction and Ollama was not disturbed,
+  so eviction under pressure remains unproven.
+- Cleanup PASS: qualification container and network removed, Akho gateway
+  200, Ollama responding, GPU baseline 7 MiB used, driver 580.196.11.
+
+Stage 2 GPU serving and lifecycle are now proven on the target GTX 1070.
+The PR stays draft with Refs until Belal decides whether the remaining
+pressure eviction proof is required before closing, or merges in stack order.
