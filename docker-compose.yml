@@ -1,0 +1,42 @@
+name: akho-inference
+
+services:
+  llamarack:
+    image: ${LLAMARACK_IMAGE:-ghcr.io/brantje/llamarack:v1.0.3-cuda@sha256:eea4d16c1b0116428357c2cb14e999d53318b70beb950c96e769a0fde836c0a1}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      NVIDIA_DRIVER_CAPABILITIES: ${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}
+      LLAMARACK_LISTEN_ADDR: :8000
+      LLAMARACK_DATA_DIR: /config
+      LLAMARACK_MODELS_DIR: /models
+      LLAMARACK_LLAMA_SERVER: /app/llama-server
+      LLAMARACK_HOST_PROC: /host/proc
+      LLAMARACK_ALWAYS_ON_RECONCILE_SECONDS: ${LLAMARACK_ALWAYS_ON_RECONCILE_SECONDS:-15}
+    volumes:
+      - ./data/config:/config
+      - ./data/models:/models
+      - /proc:/host/proc:ro
+    ports:
+      - "${LLAMARACK_MANAGEMENT_BIND:-127.0.0.1}:${LLAMARACK_MANAGEMENT_PORT:-8888}:8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/llamarack", "healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - akho-inference
+
+networks:
+  akho-inference:
+    name: akho-inference
+    driver: bridge
