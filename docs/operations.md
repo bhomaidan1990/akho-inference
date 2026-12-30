@@ -54,3 +54,33 @@ docker compose down
 Before upgrading LlamaRack, stop the manager and back up data/config
 manager.db plus any -wal and -shm sidecars. Models in data/models are
 artifacts, not state. Never delete data/ as cleanup without naming it.
+
+## local-swarm-mcp
+
+```sh
+docker compose up -d local-swarm-mcp
+```
+
+The service has no published host port. It listens on 0.0.0.0:8090 inside the
+private network only, requires the LOCAL_SWARM_API_KEY bearer token, has the
+dashboard disabled, command registration disabled, no downstream MCP servers,
+one concurrent request per backend by default, and persistent bbolt scratch
+at data/swarm/scratch.db. Backend flags point at http://llamarack:8000/v1
+with the exact Instance slug and inference key from local .env.
+
+Qualification checklist: backend health, synchronous delegate_task, async
+spawn_task, task_status, wait_task, cancel_task, session multi-turn, scratch
+write and read, scratch persistence after container restart, and confirmation
+that task and session registries are in-memory and disappear on restart.
+
+## Stage 3 results, 2026-12-30
+
+- Packaging PASS static validation: Dockerfile pins upstream commit
+  72d8ac9ed53abc8a9293183190078c58a2037112 and builder and runtime digests,
+  copies the MIT license, runs as a non-root user. Compose config renders
+  with required secret variables and no published swarm port.
+- Image build and live MCP proof: NOT RUN in this run, because Stage 2 live
+  LlamaRack Instance proof is NOT RUN and upstream runtime execution is
+  gated on that qualification. No mock result is presented as real proof.
+- Issue stays open until synchronous and asynchronous delegation pass against
+  the real LlamaRack backend.
