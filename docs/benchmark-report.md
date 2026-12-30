@@ -74,9 +74,42 @@ are summarization, formatting, structured extraction, classification and
 text transformation. Model names are explicit benchmark arguments, never
 hardcoded product defaults.
 
-Unit and mock-endpoint tests PASS on ai-pc. Expanded live probes are NOT
-RUN yet because the Alienware review worker owned the qualification stack
-during this update. The interactive overlap hook measures endpoint behavior only and
+Unit and mock-endpoint tests PASS on ai-pc. Expanded live probes ran on
+Alienware GTX 1070 Max-Q with harness head b0f93df on 2026-12-30.
+Evidence retained on Alienware as
+46-benchmark-expanded-llamarack-b0f93df.json and
+47-benchmark-expanded-ollama-b0f93df.json plus CSV rows.
+
+Expanded live results, 8 prompts, 3 repeats, concurrency 1, cold first
+after unloading the other runtime:
+
+| Metric | LlamaRack lfm2-5-gtx | Ollama lfm2.5-thinking |
+|---|---|---|
+| Correctness | 12/24 | 18/24 |
+| Cold first | 1.485 s | 4.339 s |
+| Warm median | 0.130 s | 3.931 s |
+| Warm p95 | 0.239 s | 7.110 s |
+| Decode tok/s median, wall | 133.86 | 143.93 |
+| Prompt tok/s median, wall | 239.06 | 8.50 |
+| Streaming TTFT, first content | 0.014 s, 33 content chunks | 2.977 s, 29 content chunks, 396 empty reasoning chunks |
+| Context probe | 3490 prompt tokens, 1.532 s, correctness FAIL | 3490 prompt tokens, 1.537 s, correctness FAIL |
+| Cancellation | client close after 3 content chunks, recovery correctness FAIL, server stop NOT RUN | no content before cancel at 7.240 s, recovery correctness FAIL, server stop NOT RUN |
+| Bad model | HTTP 404 PASS | HTTP 404 PASS |
+| Bad auth | HTTP 401 PASS | success, FAIL, local Ollama has no auth |
+| Concurrency 1 | 0.241 s, correctness FAIL | 3.190 s, correctness FAIL |
+| Interactive overlap hook | background active, interactive 7.316 s, endpoint only, scheduler priority NOT RUN here | background active, interactive 0.479 s, endpoint only, scheduler priority NOT RUN here |
+| VRAM before to after | 7 to 925 MiB | 7 to 933 MiB |
+| RAM available before to after | 23010893824 to 22664998912 bytes | 23322943488 to 22957260800 bytes |
+
+Per-kind correctness: LlamaRack classification 0/6, formatting 3/3,
+structured extraction 3/6, summarization 3/6, text transformation 3/3.
+Ollama classification 6/6, formatting 3/3, structured extraction 6/6,
+summarization 3/6, text transformation 0/3. Artifacts differ, instruct
+versus thinking, so correctness is not a pure runtime verdict. The
+expanded strict checks supersede the earlier 24/24 and 21/24 quality
+claim for decision purposes. Decision remains adjust and keep evaluating,
+Ollama fallback retained, cloud preserved. Akho Stage 6 live proof, not
+this endpoint hook, proves interactive scheduler priority. The interactive overlap hook measures endpoint behavior only and
 records whether the background stream was active;
 Akho scheduler priority remains backend Stage 6 proof, because Akho owns
 dispatch, scheduling, persistence, cancellation and result acceptance.
