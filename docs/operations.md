@@ -224,4 +224,6 @@ ports only, no mock backend.
 - Review fix 2026-12-30: merged current devel so the Stage 3
   -allow-agent-tasks=false patch is preserved. scripts/test-tool-exposure.sh
   builds and runs the swarm image isolated and asserts actual MCP
-  tools/list exposure.
+  tools/list exposure. Restart smoke found the swarm daemon lock file
+  persisting in the container layer and blocking restart; compose sets
+  HOME=/tmp so the lock is ephemeral while scratch stays on /data.
