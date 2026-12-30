@@ -11,6 +11,7 @@ import pressure_eviction
 
 class Handler(BaseHTTPRequestHandler):
     victim_state = "UNLOADED"
+    pressure_state = "UNLOADED"
     active_done = False
     pressure_seen = False
     reloaded = False
@@ -31,14 +32,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"status": "ok"})
         elif self.path == "/v1/models":
             self.send_json({"data": [{"id": "victim"}, {"id": "pressure"}]})
-        elif self.path == "/api/instances/victim":
-            if Handler.pressure_seen and Handler.active_done and not Handler.reloaded:
-                Handler.victim_state = "UNLOADED"
-            self.send_json({"slug": "victim", "runtime": {"state": Handler.victim_state}})
+        elif self.path in ("/api/instances/victim", "/api/instances/pressure"):
+            slug = self.path.rsplit("/", 1)[1]
+            if slug == "victim" and Handler.pressure_seen and Handler.active_done and not Handler.reloaded:
+                Handler.victim_state = "EVICTED"
+            state = Handler.victim_state if slug == "victim" else Handler.pressure_state
+            cause = "resource pressure capacity" if slug == "victim" and state == "EVICTED" else None
+            self.send_json({"slug": slug, "runtime": {"state": state, "eviction_reason": cause}})
         else:
             self.send_json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if self.path in ("/api/instances/victim/stop", "/api/instances/pressure/stop"):
+            slug = self.path.split("/")[3]
+            if slug == "victim":
+                Handler.victim_state = "UNLOADED"
+            else:
+                Handler.pressure_state = "UNLOADED"
+            self.send_json({"slug": slug, "state": "UNLOADED"})
+            return
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         model = body.get("model")
@@ -60,6 +72,7 @@ class Handler(BaseHTTPRequestHandler):
                 Handler.reloaded = True
         if model == "pressure":
             Handler.pressure_seen = True
+            Handler.pressure_state = "READY"
             while not Handler.active_done:
                 time.sleep(0.01)
         self.send_json({"choices": [{"message": {"content": "ready"}}]})
@@ -67,16 +80,26 @@ class Handler(BaseHTTPRequestHandler):
 
 class PressureEvictionTest(unittest.TestCase):
     def test_extract_state(self):
-        payload = {"instances": [{"slug": "a", "runtime": {"state": "READY"}}]}
+        payload = {"instances": [{"slug": "a", "runtime": {"state": "READY"}},
+                                 {"slug": "b", "runtime": {"state": "UNLOADED"}}]}
         self.assertEqual(pressure_eviction.extract_state(payload, "a"), "READY")
+        self.assertIsNone(pressure_eviction.extract_state(payload, "missing"))
+        self.assertIsNone(pressure_eviction.extract_state({"state": "READY"}, "a"))
+        self.assertFalse(pressure_eviction.cause_proves_pressure("idle timeout"))
+        self.assertTrue(pressure_eviction.cause_proves_pressure("VRAM pressure"))
 
     def test_private_host_guard(self):
         self.assertTrue(pressure_eviction.is_private_host("127.0.0.1"))
         self.assertTrue(pressure_eviction.is_private_host("llamarack"))
         self.assertFalse(pressure_eviction.is_private_host("example.com"))
+        with self.assertRaises(ValueError):
+            pressure_eviction.validate_private_url("https://example.com/api/{slug}", "status", True)
+        with self.assertRaises(ValueError):
+            pressure_eviction.validate_private_url("http://127.0.0.1/api/{slug}?x=1", "status", True)
 
     def test_mock_eviction_flow(self):
         Handler.victim_state = "UNLOADED"
+        Handler.pressure_state = "UNLOADED"
         Handler.active_done = False
         Handler.pressure_seen = False
         Handler.reloaded = False
@@ -91,6 +114,7 @@ class PressureEvictionTest(unittest.TestCase):
                 victim="victim",
                 pressure="pressure",
                 status_url_template="http://127.0.0.1:%d/api/instances/{slug}" % server.server_port,
+                stop_url_template="http://127.0.0.1:%d/api/instances/{slug}/stop" % server.server_port,
                 inference_key_env="TEST_INFERENCE_KEY",
                 management_key_env="TEST_MANAGEMENT_KEY",
                 timeout=10,
@@ -98,6 +122,12 @@ class PressureEvictionTest(unittest.TestCase):
                 poll_interval=0.01,
                 active_lead_seconds=0.01,
                 active_max_tokens=64,
+                victim_priority=1,
+                pressure_priority=10,
+                vram_budget_mib=1024,
+                victim_vram_mib=900,
+                pressure_vram_mib=900,
+                capacity_instances=None,
                 confirm_pressure=True,
                 dry_run=False,
             )
@@ -106,6 +136,12 @@ class PressureEvictionTest(unittest.TestCase):
             self.assertEqual(evidence["result"], "PASS")
             self.assertNotIn("inference-test", json.dumps(evidence))
             self.assertNotIn("management-test", json.dumps(evidence))
+            self.assertEqual(evidence["checks"]["active_first_chunk_before_pressure"], "PASS")
+            self.assertEqual(evidence["checks"]["victim_eviction_cause_evidence"], "PASS")
+            self.assertEqual(evidence["checks"]["cleanup_restore_state"], "PASS")
+            self.assertEqual(Handler.victim_state, "UNLOADED")
+            self.assertEqual(Handler.pressure_state, "UNLOADED")
+            self.assertIn("after_eviction_poll", evidence["resources"])
         finally:
             server.shutdown()
             server.server_close()

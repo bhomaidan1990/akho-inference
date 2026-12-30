@@ -237,6 +237,7 @@ Dry run first:
 ```sh
 python3 scripts/pressure_eviction.py --dry-run \
   --victim victim-slug --pressure pressure-slug \
+  --victim-priority 1 --pressure-priority 10 --capacity-instances 1 \
   --output pressure-eviction-evidence.json
 ```
 
@@ -247,15 +248,22 @@ free:
 LLAMARACK_INFERENCE_API_KEY=... \
 LLAMARACK_MANAGEMENT_API_KEY=... \
 LLAMARACK_INSTANCE_STATUS_URL_TEMPLATE='http://127.0.0.1:18888/.../{slug}' \
+LLAMARACK_INSTANCE_STOP_URL_TEMPLATE='http://127.0.0.1:18888/.../{slug}/stop' \
 python3 scripts/pressure_eviction.py --confirm-pressure \
   --base-url http://127.0.0.1:18888 \
   --victim victim-slug --pressure pressure-slug \
+  --victim-priority 1 --pressure-priority 10 --capacity-instances 1 \
   --output pressure-eviction-evidence.json
 ```
 
-PASS requires all of: both Instances discovered, victim warm and READY,
-active streaming victim request completes, pressure request succeeds, victim
-state becomes UNLOADED, EVICTED, STOPPED, or IDLE under pressure, and victim
-reloads to READY. Anything else is FAIL. Mock and dry-run results are not
-live proof. Record the JSON evidence, GPU memory before and after, exact
-Instance settings, and cleanup state in issue #3.
+PASS requires all of: private base, status, and stop URLs so credentials
+never go to public hosts, both Instances discovered, exact slug state
+matches with no fallback, victim warm and READY, active streaming victim
+first chunk proven before pressure, active request completes, pressure
+request succeeds, victim state becomes strictly UNLOADED or EVICTED with
+cause evidence naming pressure, resource, capacity, VRAM, memory, or
+eviction, victim reloads to READY, and cleanup restores both Instances to
+their initial states. STOPPED and IDLE do not prove eviction. Evidence
+records priority, VRAM budget or capacity, and GPU resource snapshots.
+Anything else is FAIL. Mock and dry-run results are not live proof. Record
+the JSON evidence, exact Instance settings, and cleanup state in issue #3.

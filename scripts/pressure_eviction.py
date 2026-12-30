@@ -2,7 +2,9 @@
 import argparse
 import ipaddress
 import json
+import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -12,7 +14,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 READY = {"READY", "RUNNING", "LOADED", "ACTIVE"}
-EVICTED = {"UNLOADED", "EVICTED", "STOPPED", "IDLE"}
+EVICTED = {"UNLOADED", "EVICTED"}
 
 
 def now():
@@ -20,21 +22,34 @@ def now():
 
 
 def is_private_host(host):
-    if host in {"localhost", "llamarack"}:
+    if host == "localhost":
         return True
     try:
         ip = ipaddress.ip_address(host)
-        return ip.is_loopback or ip.is_private
+        return ip.is_loopback or ip.is_private or ip.is_link_local
     except ValueError:
-        return "." not in host
+        return bool(host) and "." not in host and all(c.isalnum() or c in "_-" for c in host)
 
 
-def extract_state(payload, slug):
+def validate_private_url(url, label, require_slug=False):
+    if require_slug and "{slug}" not in url:
+        raise ValueError(label + " must contain {slug}")
+    probe = url.replace("{slug}", "slug")
+    parsed = urllib.parse.urlsplit(probe)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(label + " must be a private HTTP(S) URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError(label + " must not contain credentials, query, or fragment")
+    if not is_private_host(parsed.hostname):
+        raise ValueError(label + " host must be loopback, private, link-local, localhost, or a single-label service name; credentials are never sent to public hosts")
+    return url.rstrip("/")
+
+
+def extract_instance(payload, slug):
     matches = []
-
     def walk(value):
         if isinstance(value, dict):
-            identity = [str(value.get(k, "")) for k in ("slug", "id", "name", "model")]
+            identity = [value.get(k) for k in ("slug", "id", "name", "model")]
             if slug in identity:
                 matches.append(value)
             for child in value.values():
@@ -42,32 +57,70 @@ def extract_state(payload, slug):
         elif isinstance(value, list):
             for child in value:
                 walk(child)
-
     walk(payload)
-    candidates = matches or ([payload] if isinstance(payload, dict) else [])
-    for item in candidates:
-        for key in ("state", "status", "runtime_state", "runtimeState"):
-            if isinstance(item.get(key), str):
-                return item[key].upper()
-        runtime = item.get("runtime")
-        if isinstance(runtime, dict):
-            for key in ("state", "status"):
-                if isinstance(runtime.get(key), str):
-                    return runtime[key].upper()
-        if isinstance(runtime, str):
-            return runtime.upper()
+    return matches[0] if len(matches) == 1 else None
+
+
+def extract_state(payload, slug):
+    item = extract_instance(payload, slug)
+    if item is None:
+        return None
+    for key in ("state", "status", "runtime_state", "runtimeState"):
+        if isinstance(item.get(key), str):
+            return item[key].upper()
+    runtime = item.get("runtime")
+    if isinstance(runtime, dict):
+        for key in ("state", "status"):
+            if isinstance(runtime.get(key), str):
+                return runtime[key].upper()
+    if isinstance(runtime, str):
+        return runtime.upper()
     return None
 
 
+def extract_cause(payload, slug):
+    item = extract_instance(payload, slug)
+    if item is None:
+        return None
+    sources = [item, item.get("runtime") if isinstance(item.get("runtime"), dict) else {}]
+    for source in sources:
+        for key in ("eviction_reason", "evict_reason", "cause", "reason",
+                    "last_transition_reason", "transition_reason", "unload_reason"):
+            if isinstance(source.get(key), str) and source[key].strip():
+                return source[key].strip()[:300]
+    return None
+
+
+def cause_proves_pressure(cause):
+    if not cause:
+        return False
+    lowered = cause.lower()
+    return any(word in lowered for word in ("pressure", "evict", "resource", "capacity", "vram", "memory"))
+
+
+def resource_snapshot():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+        if out.returncode == 0 and out.stdout.strip():
+            name, used, total, util = [part.strip() for part in out.stdout.strip().splitlines()[0].split(",")]
+            return {"gpu": name, "vram_used_mib": int(used), "vram_total_mib": int(total),
+                    "utilization_percent": int(util)}
+    except Exception:
+        pass
+    return {"gpu": None, "vram_used_mib": None, "vram_total_mib": None, "utilization_percent": None}
+
+
 class Client:
-    def __init__(self, base_url, inference_key, management_key, status_template, timeout):
+    def __init__(self, base_url, inference_key, management_key, status_template, timeout, stop_template=""):
         self.base_url = base_url.rstrip("/")
         self.inference_key = inference_key
         self.management_key = management_key
         self.status_template = status_template
+        self.stop_template = stop_template
         self.timeout = timeout
 
-    def request(self, method, url, key=None, body=None, stream=False):
+    def request(self, method, url, key=None, body=None, stream=False, on_first_chunk=None, response_holder=None):
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Content-Type": "application/json"}
         if key:
@@ -76,6 +129,8 @@ class Client:
         started = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                if response_holder is not None:
+                    response_holder["response"] = response
                 if stream:
                     chunks = []
                     first_chunk_at = None
@@ -88,6 +143,8 @@ class Client:
                             break
                         if first_chunk_at is None:
                             first_chunk_at = time.monotonic() - started
+                            if on_first_chunk:
+                                on_first_chunk(first_chunk_at)
                         chunks.append(payload)
                     return {
                         "ok": True,
@@ -120,7 +177,7 @@ class Client:
                 "error": str(error)[:500],
             }
 
-    def chat(self, slug, prompt, max_tokens=16, stream=False):
+    def chat(self, slug, prompt, max_tokens=16, stream=False, on_first_chunk=None, response_holder=None):
         return self.request(
             "POST",
             self.base_url + "/v1/chat/completions",
@@ -133,13 +190,25 @@ class Client:
                 "stream": stream,
             },
             stream=stream,
+            on_first_chunk=on_first_chunk,
+            response_holder=response_holder,
         )
 
     def instance_state(self, slug):
         url = self.status_template.format(slug=urllib.parse.quote(slug, safe=""))
         result = self.request("GET", url, self.management_key)
         state = extract_state(result.get("body"), slug) if result["ok"] else None
-        return state, {k: v for k, v in result.items() if k != "body"}
+        cause = extract_cause(result.get("body"), slug) if result["ok"] else None
+        detail = {k: v for k, v in result.items() if k != "body"}
+        detail.update({"matched_slug": slug if state is not None else None, "cause": cause})
+        return state, detail
+
+    def stop_instance(self, slug):
+        if not self.stop_template:
+            return {"ok": False, "status": None, "error": "stop URL template not configured"}
+        url = self.stop_template.format(slug=urllib.parse.quote(slug, safe=""))
+        result = self.request("POST", url, self.management_key, {})
+        return {k: v for k, v in result.items() if k != "body"}
 
 
 def public_result(result):
@@ -155,6 +224,38 @@ def public_result(result):
     return copy
 
 
+
+def validate_config(args):
+    validate_private_url(args.base_url, "base URL")
+    if args.status_url_template:
+        validate_private_url(args.status_url_template, "status URL template", require_slug=True)
+    if getattr(args, "stop_url_template", ""):
+        validate_private_url(args.stop_url_template, "stop URL template", require_slug=True)
+    if args.victim == args.pressure:
+        raise ValueError("victim and pressure slugs must differ")
+    ranges = (("timeout", args.timeout, 0.001, 3600),
+              ("eviction_timeout", args.eviction_timeout, 0.001, 3600),
+              ("poll_interval", args.poll_interval, 0.001, 60),
+              ("active_lead_seconds", args.active_lead_seconds, 0, 60),
+              ("active_max_tokens", args.active_max_tokens, 1, 32768))
+    for name, value, low, high in ranges:
+        if not math.isfinite(value) or not low <= value <= high:
+            raise ValueError(f"{name} must be between {low} and {high}")
+    victim_priority = getattr(args, "victim_priority", None)
+    pressure_priority = getattr(args, "pressure_priority", None)
+    if victim_priority is None or pressure_priority is None or pressure_priority <= victim_priority:
+        raise ValueError("pressure priority must be greater than victim priority")
+    budget = getattr(args, "vram_budget_mib", None)
+    victim_vram = getattr(args, "victim_vram_mib", None)
+    pressure_vram = getattr(args, "pressure_vram_mib", None)
+    capacity = getattr(args, "capacity_instances", None)
+    if capacity is not None and capacity != 1:
+        raise ValueError("capacity_instances must be 1 for this proof")
+    if capacity is None:
+        if not budget or not victim_vram or not pressure_vram or budget >= victim_vram + pressure_vram:
+            raise ValueError("provide capacity_instances=1 or a VRAM budget smaller than victim plus pressure VRAM")
+
+
 def run(args):
     evidence = {
         "started_at": now(),
@@ -162,6 +263,15 @@ def run(args):
         "base_url": args.base_url,
         "victim": args.victim,
         "pressure": args.pressure,
+        "config": {
+            "victim_priority": getattr(args, "victim_priority", None),
+            "pressure_priority": getattr(args, "pressure_priority", None),
+            "vram_budget_mib": getattr(args, "vram_budget_mib", None),
+            "victim_vram_mib": getattr(args, "victim_vram_mib", None),
+            "pressure_vram_mib": getattr(args, "pressure_vram_mib", None),
+            "capacity_instances": getattr(args, "capacity_instances", None),
+        },
+        "resources": {},
         "checks": {},
         "events": [],
         "result": "NOT RUN",
@@ -174,12 +284,10 @@ def run(args):
         evidence["checks"][name] = "PASS" if passed else "FAIL"
         return passed
 
-    host = urllib.parse.urlparse(args.base_url).hostname or ""
-    if not is_private_host(host):
-        evidence["error"] = "base URL host must be loopback, private, or a Docker service name"
-        return evidence, 2
-    if args.victim == args.pressure:
-        evidence["error"] = "victim and pressure slugs must differ"
+    try:
+        validate_config(args)
+    except ValueError as error:
+        evidence["error"] = str(error)
         return evidence, 2
     if args.dry_run:
         evidence["checks"]["config"] = "PASS"
@@ -189,7 +297,7 @@ def run(args):
     if not args.confirm_pressure:
         evidence["error"] = "live run requires --confirm-pressure"
         return evidence, 2
-    if not args.status_url_template or "{slug}" not in args.status_url_template:
+    if not args.status_url_template:
         evidence["error"] = "status URL template with {slug} is required"
         return evidence, 2
     inference_key = os.environ.get(args.inference_key_env, "")
@@ -198,79 +306,140 @@ def run(args):
         evidence["error"] = "inference and management keys must be set in named environment variables"
         return evidence, 2
 
-    client = Client(
-        args.base_url,
-        inference_key,
-        management_key,
-        args.status_url_template,
-        args.timeout,
-    )
+    client = Client(args.base_url, inference_key, management_key,
+                    args.status_url_template, args.timeout,
+                    getattr(args, "stop_url_template", ""))
+    initial_states = {}
+    cleanup_done = False
+
+    def restore_state(slug, desired):
+        current, detail = client.instance_state(slug)
+        event("cleanup_state_before_restore", {"slug": slug, "state": current, "desired": desired, "request": detail})
+        if desired in READY and current not in READY:
+            result = client.chat(slug, "Reply with the single word: ready")
+            event("cleanup_reload", {"slug": slug, "result": public_result(result)})
+        elif desired in EVICTED and current not in EVICTED:
+            result = client.stop_instance(slug)
+            event("cleanup_stop", {"slug": slug, "result": result})
+        elif desired not in READY and desired not in EVICTED:
+            event("cleanup_unknown_initial_state", {"slug": slug, "desired": desired})
+            return False
+        restored, detail = client.instance_state(slug)
+        event("cleanup_state_after_restore", {"slug": slug, "state": restored, "desired": desired, "request": detail})
+        return (restored in READY) if desired in READY else (restored in EVICTED)
+
+    def cleanup():
+        nonlocal cleanup_done
+        if cleanup_done or not initial_states:
+            return True
+        cleanup_done = True
+        evidence["resources"]["cleanup_before"] = resource_snapshot()
+        results = {}
+        for slug in (args.pressure, args.victim):
+            if slug in initial_states:
+                results[slug] = restore_state(slug, initial_states[slug])
+        evidence["resources"]["cleanup_after"] = resource_snapshot()
+        return check("cleanup_restore_state", bool(results) and all(results.values()))
+
+    def finish(code):
+        if initial_states:
+            cleanup()
+        passed = code == 0 and all(value == "PASS" for value in evidence["checks"].values())
+        evidence["result"] = "PASS" if passed else "FAIL"
+        evidence["finished_at"] = now()
+        return evidence, 0 if passed else 1
+
+    evidence["resources"]["before"] = resource_snapshot()
     health = client.request("GET", args.base_url.rstrip("/") + "/health")
     event("health", public_result(health))
     if not check("health", health["ok"]):
-        evidence["result"] = "FAIL"
-        return evidence, 1
+        return finish(1)
     models = client.request("GET", args.base_url.rstrip("/") + "/v1/models", inference_key)
     model_ids = public_result(models).get("models", [])
     event("discovery", public_result(models))
     if not check("both_instances_discovered", args.victim in model_ids and args.pressure in model_ids):
-        evidence["result"] = "FAIL"
-        return evidence, 1
+        return finish(1)
+    for slug in (args.victim, args.pressure):
+        state, detail = client.instance_state(slug)
+        initial_states[slug] = state
+        event("initial_state", {"slug": slug, "state": state, "request": detail})
+    if not check("initial_states_exact_slug", all(state is not None for state in initial_states.values())):
+        return finish(1)
 
     warm = client.chat(args.victim, "Reply with the single word: ready")
     event("victim_warm", public_result(warm))
     state, status_result = client.instance_state(args.victim)
     event("victim_state_after_warm", {"state": state, "request": status_result})
+    evidence["resources"]["victim_ready"] = resource_snapshot()
     if not check("victim_ready", warm["ok"] and state in READY):
-        evidence["result"] = "FAIL"
-        return evidence, 1
+        return finish(1)
 
     active_result = {}
-    active_started = threading.Event()
+    first_chunk = threading.Event()
+    response_holder = {}
 
     def active_request():
-        active_started.set()
-        active_result.update(
-            client.chat(
-                args.victim,
-                "Count slowly from 1 to 200, one number per line.",
-                max_tokens=args.active_max_tokens,
-                stream=True,
-            )
-        )
+        active_result.update(client.chat(
+            args.victim, "Count slowly from 1 to 200, one number per line.",
+            max_tokens=args.active_max_tokens, stream=True,
+            on_first_chunk=lambda seconds: first_chunk.set(),
+            response_holder=response_holder))
 
     thread = threading.Thread(target=active_request, daemon=True)
     thread.start()
-    active_started.wait(timeout=5)
-    time.sleep(args.active_lead_seconds)
-    event("active_started", {"victim": args.victim})
+    if not first_chunk.wait(timeout=min(args.timeout, 30)):
+        event("active_first_chunk_timeout", {"victim": args.victim})
+        response = response_holder.get("response")
+        if response is not None:
+            response.close()
+        thread.join(timeout=5)
+        check("active_first_chunk_before_pressure", False)
+        return finish(1)
+    if args.active_lead_seconds:
+        time.sleep(args.active_lead_seconds)
+    evidence["resources"]["active_before_pressure"] = resource_snapshot()
+    event("active_first_chunk", {"victim": args.victim, "active_before_pressure": thread.is_alive()})
+    if not check("active_first_chunk_before_pressure", thread.is_alive()):
+        return finish(1)
     pressure = client.chat(args.pressure, "Reply with the single word: pressure")
     event("pressure_chat", public_result(pressure))
+    evidence["resources"]["after_pressure"] = resource_snapshot()
     thread.join(timeout=args.timeout)
+    if thread.is_alive():
+        event("active_join_timeout_abort", {"victim": args.victim})
+        response = response_holder.get("response")
+        if response is not None:
+            response.close()
+        thread.join(timeout=5)
+        check("active_request_protected", False)
+        check("pressure_request_succeeded", pressure["ok"])
+        return finish(1)
     event("active_finished", public_result(active_result))
-    check("active_request_protected", bool(active_result.get("ok")) and active_result.get("chunks", 0) > 0)
+    check("active_request_protected", bool(active_result.get("ok")) and active_result.get("chunks", 0) > 0
+          and active_result.get("first_chunk_seconds") is not None)
     check("pressure_request_succeeded", pressure["ok"])
 
     deadline = time.monotonic() + args.eviction_timeout
     evicted_state = None
+    eviction_cause = None
     while time.monotonic() < deadline:
         evicted_state, status_result = client.instance_state(args.victim)
-        event("victim_state_poll", {"state": evicted_state, "request": status_result})
+        eviction_cause = status_result.get("cause")
+        event("victim_state_poll", {"state": evicted_state, "cause": eviction_cause, "request": status_result})
         if evicted_state in EVICTED:
             break
         time.sleep(args.poll_interval)
+    evidence["resources"]["after_eviction_poll"] = resource_snapshot()
     check("victim_evicted_under_pressure", evicted_state in EVICTED)
+    check("victim_eviction_cause_evidence", cause_proves_pressure(eviction_cause))
 
     reload_result = client.chat(args.victim, "Reply with the single word: reloaded")
     event("victim_reload", public_result(reload_result))
     reload_state, status_result = client.instance_state(args.victim)
     event("victim_state_after_reload", {"state": reload_state, "request": status_result})
+    evidence["resources"]["after_reload"] = resource_snapshot()
     check("victim_reload_ready", reload_result["ok"] and reload_state in READY)
-
-    passed = all(value == "PASS" for value in evidence["checks"].values())
-    evidence["result"] = "PASS" if passed else "FAIL"
-    evidence["finished_at"] = now()
-    return evidence, 0 if passed else 1
+    return finish(0)
 
 
 def main(argv=None):
@@ -279,6 +448,7 @@ def main(argv=None):
     parser.add_argument("--victim", required=True)
     parser.add_argument("--pressure", required=True)
     parser.add_argument("--status-url-template", default=os.environ.get("LLAMARACK_INSTANCE_STATUS_URL_TEMPLATE", ""))
+    parser.add_argument("--stop-url-template", default=os.environ.get("LLAMARACK_INSTANCE_STOP_URL_TEMPLATE", ""))
     parser.add_argument("--inference-key-env", default="LLAMARACK_INFERENCE_API_KEY")
     parser.add_argument("--management-key-env", default="LLAMARACK_MANAGEMENT_API_KEY")
     parser.add_argument("--output", default="pressure-eviction-evidence.json")
@@ -287,6 +457,12 @@ def main(argv=None):
     parser.add_argument("--poll-interval", type=float, default=1)
     parser.add_argument("--active-lead-seconds", type=float, default=1)
     parser.add_argument("--active-max-tokens", type=int, default=512)
+    parser.add_argument("--victim-priority", type=int, required=True)
+    parser.add_argument("--pressure-priority", type=int, required=True)
+    parser.add_argument("--vram-budget-mib", type=int)
+    parser.add_argument("--victim-vram-mib", type=int)
+    parser.add_argument("--pressure-vram-mib", type=int)
+    parser.add_argument("--capacity-instances", type=int)
     parser.add_argument("--confirm-pressure", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
