@@ -1,0 +1,36 @@
+[
+  {
+    "id": "summarize-log",
+    "kind": "summarization",
+    "prompt": "Summarize in two sentences: service started, model loaded in 4s, request completed, cache hit rate 80 percent, no errors.",
+    "expect_contains": [
+      "model"
+    ]
+  },
+  {
+    "id": "format-table",
+    "kind": "formatting",
+    "prompt": "Format as a markdown table with columns name and score: ann 3, bob 5.",
+    "expect_contains": [
+      "ann",
+      "bob"
+    ]
+  },
+  {
+    "id": "extract-json",
+    "kind": "structured-extraction",
+    "prompt": "Return only JSON with keys city and temp from: Berlin is 21 degrees.",
+    "expect_json_keys": [
+      "city",
+      "temp"
+    ]
+  },
+  {
+    "id": "classify",
+    "kind": "lightweight-analysis",
+    "prompt": "Classify as bug, feature, or docs: the login button crashes the app. Reply with one word.",
+    "expect_contains": [
+      "bug"
+    ]
+  }
+]
