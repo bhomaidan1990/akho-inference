@@ -226,4 +226,4 @@ ports only, no mock backend.
   builds and runs the swarm image isolated and asserts actual MCP
   tools/list exposure. Restart smoke found the swarm daemon lock file
   persisting in the container layer and blocking restart; compose sets
-  HOME=/tmp so the lock is ephemeral while scratch stays on /data.
+  HOME=/tmp with tmpfs /tmp so the lock is ephemeral while scratch stays on /data.

@@ -14,13 +14,16 @@ fi
 docker rm -f "$name" >/dev/null 2>&1 || true
 cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
-docker run -d --name "$name" --security-opt no-new-privileges:true \
+docker run -d --name "$name" -e HOME=/tmp --tmpfs /tmp --security-opt no-new-privileges:true \
   --cap-drop ALL -p "127.0.0.1:${port}:8090" "$image" \
   -transport http -http-addr 0.0.0.0:8090 -api-key "$key" \
   -allow-command-registration=false -allow-agent-tasks=false \
   -max-concurrent-per-backend 1 -store-path /data/scratch.db \
   -backend-name llamarack-local -backend-url http://127.0.0.1:9/v1 \
   -backend-model tool-exposure-test -backend-key unused >/dev/null
+sleep 2
+docker restart "$name" >/dev/null
+echo restarted swarm container, lock file must not block startup
 url="http://127.0.0.1:${port}/mcp"
 headers="$(mktemp)"
 trap 'rm -f "$headers"; cleanup' EXIT INT TERM
