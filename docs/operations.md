@@ -211,3 +211,51 @@ ports only, no mock backend.
   registration disabled.
 - Cleanup PASS: qualification containers and network removed, GPU back to
   7 MiB, Akho gateway 200, Ollama idle.
+
+## Resource-pressure eviction proof
+
+Live proof is NOT RUN yet. It waits for the Alienware GPU and qualification
+stack to be free. The harness is `scripts/pressure_eviction.py`, with mock
+coverage in `scripts/test_pressure_eviction.py`.
+
+Prepare two distinct evictable Instances in an isolated LlamaRack project:
+a lower-priority victim and a higher-priority pressure Instance. Use a VRAM
+budget or Instance limit that cannot keep both resident, always-on disabled,
+idle unload longer than the test, autoload enabled, and active-request
+protection enabled. Do not disturb Ollama or the main Akho stack. Management
+stays on loopback, and inference and management credentials stay separate in
+local environment variables, never in evidence or git.
+
+The management status route is explicit because it must match the deployed
+LlamaRack build. Set `LLAMARACK_INSTANCE_STATUS_URL_TEMPLATE` to the loopback
+management URL containing `{slug}`, after confirming it in that build. The
+harness accepts a state at `state`, `status`, `runtime_state`, or
+`runtime.state`, including inside an Instance list matched by slug.
+
+Dry run first:
+
+```sh
+python3 scripts/pressure_eviction.py --dry-run \
+  --victim victim-slug --pressure pressure-slug \
+  --output pressure-eviction-evidence.json
+```
+
+Live run, only in the isolated project and only after confirming the GPU is
+free:
+
+```sh
+LLAMARACK_INFERENCE_API_KEY=... \
+LLAMARACK_MANAGEMENT_API_KEY=... \
+LLAMARACK_INSTANCE_STATUS_URL_TEMPLATE='http://127.0.0.1:18888/.../{slug}' \
+python3 scripts/pressure_eviction.py --confirm-pressure \
+  --base-url http://127.0.0.1:18888 \
+  --victim victim-slug --pressure pressure-slug \
+  --output pressure-eviction-evidence.json
+```
+
+PASS requires all of: both Instances discovered, victim warm and READY,
+active streaming victim request completes, pressure request succeeds, victim
+state becomes UNLOADED, EVICTED, STOPPED, or IDLE under pressure, and victim
+reloads to READY. Anything else is FAIL. Mock and dry-run results are not
+live proof. Record the JSON evidence, GPU memory before and after, exact
+Instance settings, and cleanup state in issue #3.
