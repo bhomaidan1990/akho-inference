@@ -55,6 +55,7 @@ services:
       - -api-key
       - ${LOCAL_SWARM_API_KEY:?set LOCAL_SWARM_API_KEY in local .env}
       - -allow-command-registration=false
+      - -allow-agent-tasks=false
       - -max-concurrent-per-backend
       - ${LOCAL_SWARM_MAX_CONCURRENT_PER_BACKEND:-1}
       - -store-path
