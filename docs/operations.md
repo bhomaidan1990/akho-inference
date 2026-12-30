@@ -55,6 +55,104 @@ Before upgrading LlamaRack, stop the manager and back up data/config
 manager.db plus any -wal and -shm sidecars. Models in data/models are
 artifacts, not state. Never delete data/ as cleanup without naming it.
 
+## Live qualification on Alienware, 2026-12-30 evening
+
+Isolated qualification project akho-inference-qual ran the pinned official
+image on Alienware with a private network, loopback-only
+127.0.0.1:18888 management port, persistent config and models volumes under
+the evidence folder, and secrets in a mode 600 local env file. Akho, Penpot
+and Ollama were not disturbed.
+
+Auth PASS: health returned ok, unauthenticated management models returned
+401, unauthenticated /v1/models returned 401 invalid_api_key, bootstrap and
+login worked, a separate inference API key was created, authenticated
+/v1/models returned the Instance slug after registration.
+
+Artifact results:
+
+- Ollama lfm2.5-thinking Q4_K_M blob, 731152832 bytes, GGUF magic and
+  sha256 verified: FAIL in bundled llama.cpp b10853, tensor
+  token_embd_norm.weight not found. Ollama storage is not assumed compatible,
+  and this proves why.
+- Ollama lfm3-vl Q4_K_M model blob plus mmproj projector: FAIL, unknown
+  model architecture lfm3 in bundled llama.cpp b10853.
+- Official LiquidAI LFM2.5-1.2B-Instruct-GGUF at revision
+  8ed288026e23958ad9dfa92d53ed773a8eee7125, file
+  LFM2.5-1.2B-Instruct-Q4_K_M.gguf, 730895168 bytes, sha256
+  b1b3de114215d9507409a662a501a631095a479a419584e8a2ded6304b19b4f5 verified.
+  Architecture lfm2, quantization Q4_K_M, trained context 128000, configured
+  context 4096. License is the LFM Open License in the upstream repo, not
+  MIT or Apache.
+
+One Instance was registered: slug lfm2-5-gtx, model slug
+lfm2-5-1-2b-instruct-q4-k-m, context 4096, manual GPU mode CUDA0,
+n-gpu-layers 999, parallel 1, max pending requests 1, autoload enabled,
+always-on disabled, eviction enabled, idle unload 300 seconds. The slug was
+the exact /v1/models ID.
+
+GPU inference FAIL: cold chat returned 503 worker exited during startup.
+Worker log root cause: CUDA error: the provided PTX was compiled with an
+unsupported toolchain. Image CUDA 12.8, Alienware driver 555.42.02, GTX 1070
+Max-Q compute 6.1. VRAM stayed 3453 MiB used and 4655 MiB free, only the
+existing Ollama llama-server held GPU memory. No GPU OOM occurred.
+
+CPU diagnostic PASS, not GPU proof: with GPU visibility emptied only for
+diagnosis, cold chat returned ready in 4.143 seconds, warm chat returned 4
+in 0.581 seconds, streaming count worked, bad model returned 404
+model_not_found, bad auth returned 401, client cancellation after 3 chunks
+recovered with a sane alive reply, stop reached UNLOADED, autoload reload
+returned reloaded in 2.343 seconds, shared second request returned shared
+in 0.214 seconds. Instance config was restored to manual CUDA0 with
+n-gpu-layers 999 and stopped after the diagnostic.
+
+NOT RUN: GPU warm inference, GPU streaming, GPU cancellation, GPU lifecycle,
+idle unload timing, resource-pressure eviction, active inference under
+pressure, and context-limit error proof. Eviction under pressure was not run
+because GPU inference is blocked by the driver and Ollama must not be
+disturbed.
+
+Stage 2 gate remains open. LlamaRack deployment, auth, model registration,
+Instance registration and CPU lifecycle are proven. GPU serving is FAIL on
+the current Alienware driver, so this PR stays draft with Refs, not Closes.
+Next step is a Belal decision: update the Alienware NVIDIA driver for CUDA
+12.8 PTX support, or qualify a different pinned LlamaRack image with an
+older CUDA toolchain. Ollama fallback remains required.
+
+## GPU rerun after driver 580 update, 2026-12-30 night
+
+Ubuntu nvidia-driver-580 580.196.11 installed and Alienware rebooted after
+other work completed. Driver 580.196.11 loaded, Akho, Penpot and Ollama
+verified healthy after reboot. Isolated qualification project reran with the
+same pinned official image, private network, loopback-only 127.0.0.1:18888,
+existing LiquidAI model and Instance lfm2-5-gtx, manual CUDA0, n-gpu-layers
+999, parallel 1, max pending 1, context 4096, autoload on, always-on off,
+eviction on, idle unload 300 seconds.
+
+- Auth and discovery PASS: unauthenticated /v1/models 401, authenticated
+  /v1/models returned lfm2-5-gtx, Instance config verified via management API.
+- Cold GPU chat PASS: ready in 24.299s including first PTX JIT, predicted
+  130.7 tok/s. llama-server used 908 MiB VRAM, total 917 MiB used.
+- Warm GPU chat PASS: 4 in 0.035s, prompt 955 tok/s, predicted 132 tok/s.
+- Streaming PASS: 16 chunks, DONE received, predicted 140 tok/s.
+- Errors PASS: bad model 404 model_not_found, bad auth 401 invalid_api_key.
+- Cancellation PASS: client abort after 3 chunks, next chat Alive in 0.038s.
+- Unload PASS: stop 204, runtime UNLOADED, VRAM back to 7 MiB used.
+- Reload PASS: autoload chat reloaded in 1.263s, shared request shared in
+  0.030s at 144 tok/s predicted, runtime READY.
+- Context probe PASS: 3513 prompt tokens served within configured 4096
+  context, prompt 1307ms.
+- Idle unload PASS: loaded at 917 MiB, still READY at 300s, UNLOADED by
+  330s, VRAM back to 7 MiB used.
+- NOT RUN: resource-pressure eviction and active inference under pressure.
+  No second model was loaded to force eviction and Ollama was not disturbed,
+  so eviction under pressure remains unproven.
+- Cleanup PASS: qualification container and network removed, Akho gateway
+  200, Ollama responding, GPU baseline 7 MiB used, driver 580.196.11.
+
+Stage 2 GPU serving and lifecycle are now proven on the target GTX 1070.
+The PR stays draft with Refs until Belal decides whether the remaining
+pressure eviction proof is required before closing, or merges in stack order.
+
 ## local-swarm-mcp
 
 ```sh
@@ -63,10 +161,15 @@ docker compose up -d local-swarm-mcp
 
 The service has no published host port. It listens on 0.0.0.0:8090 inside the
 private network only, requires the LOCAL_SWARM_API_KEY bearer token, has the
-dashboard disabled, command registration disabled, no downstream MCP servers,
-one concurrent request per backend by default, and persistent bbolt scratch
-at data/swarm/scratch.db. Backend flags point at http://llamarack:8000/v1
-with the exact Instance slug and inference key from local .env.
+dashboard disabled, command registration disabled, agent tasks disabled
+(-allow-agent-tasks=false, local patch on the pinned upstream commit so
+spawn_agent_task and list_available_agent_tools are not offered), no
+downstream MCP servers, one concurrent request per backend by default, and
+persistent bbolt scratch at data/swarm/scratch.db. Backend flags point at
+http://llamarack:8000/v1 with the exact Instance slug and inference key from
+local .env. The bind-mounted data/swarm directory must be writable by the
+non-root swarm user (uid 100, gid 101), for example
+sudo chown 100:101 data/swarm, or scratch tools fail with permission denied.
 
 Qualification checklist: backend health, synchronous delegate_task, async
 spawn_task, task_status, wait_task, cancel_task, session multi-turn, scratch
@@ -75,15 +178,39 @@ that task and session registries are in-memory and disappear on restart.
 
 ## Stage 3 results, 2026-12-30
 
-- Packaging PASS static validation: Dockerfile pins upstream commit
-  72d8ac9ed53abc8a9293183190078c58a2037112 and builder and runtime digests,
-  copies the MIT license, runs as a non-root user. Compose config renders
-  with required secret variables and no published swarm port.
-- Image build and live MCP proof: NOT RUN in this run, because Stage 2 live
-  LlamaRack Instance proof is NOT RUN and upstream runtime execution is
-  gated on that qualification. No mock result is presented as real proof.
-- Issue stays open until synchronous and asynchronous delegation pass against
-  the real LlamaRack backend.
+Live qualification on Alienware GTX 1070 Max-Q, driver 580.196.11,
+LlamaRack Instance lfm2-5-gtx, isolated private network, loopback test
+ports only, no mock backend.
+
+- Image build PASS: pinned upstream commit
+  72d8ac9ed53abc8a9293183190078c58a2037112, 24.3 MB, non-root swarm user,
+  MIT license copied, no secrets in image history.
+- Stack and auth PASS: LlamaRack health 200, swarm MCP unauthenticated and
+  wrong bearer token both 401, authenticated initialize PASS.
+- Tools PASS after fix: upstream offered spawn_agent_task even with no
+  downstream servers. Local patch
+  patches/local-swarm-mcp-allow-agent-tasks.patch adds -allow-agent-tasks,
+  default off, compose passes false. Retest tools/list has 25 tools with
+  spawn_agent_task and list_available_agent_tools absent, downstream server
+  list empty, no shell or filesystem tools.
+- Synchronous delegation PASS: summarization cold 26.5 s including model
+  load at 917 MiB VRAM, formatting, structured extraction and
+  classification warm under 0.2 s, unknown backend error reported.
+- Async PASS: spawn_task, task_status, wait_task and list_tasks completed
+  with result, cancel_task cancelled a running task, one concurrent
+  request per backend configured.
+- Sessions and context PASS: multi-turn session recalled the code word,
+  history and list correct, close PASS, compact_context and
+  estimate_tokens PASS.
+- Scratch PASS: set, get and list, value persisted across swarm container
+  recreate, delete PASS. Task and session registries are in-memory and
+  empty after restart, as documented.
+- Security PASS: production compose publishes no swarm port, qualification
+  ports loopback only, swarm environment holds only the inference and swarm
+  keys, no LlamaRack management credential, dashboard and command
+  registration disabled.
+- Cleanup PASS: qualification containers and network removed, GPU back to
+  7 MiB, Akho gateway 200, Ollama idle.
 
 ## Stage 6 deployment hardening, 2026-12-30
 
@@ -94,5 +221,7 @@ that task and session registries are in-memory and disappear on restart.
   example config.
 - Swarm container drops all Linux capabilities. Both services set
   no-new-privileges. Dashboard stays disabled because -ui is never passed.
-- Live restart, scratch persistence and failure smoke: NOT RUN, dependent on
-  Stage 2 and 3 live qualification. Issue stays open for that gate.
+- Review fix 2026-12-30: merged current devel so the Stage 3
+  -allow-agent-tasks=false patch is preserved. scripts/test-tool-exposure.sh
+  builds and runs the swarm image isolated and asserts actual MCP
+  tools/list exposure.
