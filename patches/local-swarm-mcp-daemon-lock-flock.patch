@@ -1,0 +1,403 @@
+diff --git a/internal/daemonlock/liveness_fallback.go b/internal/daemonlock/liveness_fallback.go
+new file mode 100644
+index 0000000..2c73201
+--- /dev/null
++++ b/internal/daemonlock/liveness_fallback.go
+@@ -0,0 +1,9 @@
++//go:build !unix && !windows
++
++package daemonlock
++
++// processAlive cannot probe another process on this platform, so a
++// recorded PID is never treated as proof of a live holder.
++func processAlive(pid int) bool {
++	return false
++}
+diff --git a/internal/daemonlock/liveness_unix.go b/internal/daemonlock/liveness_unix.go
+index 19a2383..7684087 100644
+--- a/internal/daemonlock/liveness_unix.go
++++ b/internal/daemonlock/liveness_unix.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build unix
+ 
+ package daemonlock
+ 
+diff --git a/internal/daemonlock/lock.go b/internal/daemonlock/lock.go
+index 116be5b..573c68c 100644
+--- a/internal/daemonlock/lock.go
++++ b/internal/daemonlock/lock.go
+@@ -1,10 +1,11 @@
+ // Package daemonlock implements the leader-election lockfile used to decide
+ // which of possibly several concurrently-started local-swarm-mcp processes
+-// becomes the one persistent daemon. A stale lock (left behind by a daemon
+-// that crashed without cleaning up) is detected via OS process liveness and
+-// reclaimed automatically; a live lock holder that isn't actually
+-// responding as a real local-swarm-mcp daemon is left alone and reported as
+-// a genuine conflict rather than silently overridden.
++// becomes the one persistent daemon. On supported Unix platforms the lock is a kernel-held
++// flock, so a lock file left behind by a crashed daemon, a previous
++// container incarnation reusing PID 1, or any other dead holder is
++// reclaimed automatically: the recorded PID is diagnostic only and is
++// never trusted for liveness. A genuinely live holder keeps the flock
++// and is reported as a conflict rather than silently overridden.
+ package daemonlock
+ 
+ import (
+@@ -15,7 +16,8 @@ import (
+ 	"strconv"
+ )
+ 
+-// Info is the content written into the lock file.
++// Info is the content written into the lock file. It is diagnostic only;
++// where flock is supported, ownership is the kernel flock, not this PID.
+ type Info struct {
+ 	PID int `json:"pid"`
+ }
+@@ -24,6 +26,7 @@ type Info struct {
+ // acquired it is shutting down.
+ type Lock struct {
+ 	path string
++	file *os.File
+ }
+ 
+ // ErrHeld is returned by TryAcquire when a live process already holds the
+@@ -40,42 +43,45 @@ func (e *ErrHeld) Error() string {
+ 
+ // TryAcquire attempts to acquire the lockfile at path.
+ //
+-// If the file doesn't exist, or exists but names a PID that is no longer
+-// running (a stale lock from an unclean shutdown), it is created/overwritten
+-// with the current process's PID and acquisition succeeds. If it names a
+-// PID that is still alive, TryAcquire returns *ErrHeld without touching the
+-// file - the caller should confirm via an independent liveness signal
+-// (health check) before treating that PID as a legitimate daemon.
++// Where flock is supported, acquisition is an exclusive non-blocking
++// flock held for the
++// lifetime of the returned Lock. A lock file left behind by a dead holder
++// carries no flock, so it is reclaimed even when its recorded PID has been
++// reused by the current process, as happens when a container restarts and
++// the new daemon is again PID 1. If a live process holds the flock,
++// TryAcquire returns *ErrHeld without touching the file.
+ func TryAcquire(path string) (*Lock, error) {
+-	if existing, err := readInfo(path); err == nil {
+-		if processAlive(existing.PID) {
+-			return nil, &ErrHeld{PID: existing.PID}
+-		}
+-		// Stale: the lock file's PID is dead. Fall through to reclaim it.
+-	}
+-
+ 	if dir := filepath.Dir(path); dir != "" {
+ 		if err := os.MkdirAll(dir, 0o755); err != nil {
+ 			return nil, fmt.Errorf("create lock directory: %w", err)
+ 		}
+ 	}
++	return acquire(path)
++}
++
++// Release releases the lock. Where flock is supported, the lock file
++// itself is left in
++// place: removing it while another process may already have it open would
++// let two processes flock different inodes and both believe they hold the
++// lock. A leftover file carries no flock and is reclaimed by the next
++// acquirer. Safe to call more than once.
++func (l *Lock) Release() error {
++	return l.release()
++}
+ 
++func writeInfo(file *os.File) error {
+ 	data, err := json.Marshal(Info{PID: os.Getpid()})
+ 	if err != nil {
+-		return nil, err
++		return err
+ 	}
+-	if err := os.WriteFile(path, data, 0o600); err != nil {
+-		return nil, fmt.Errorf("write lock file %s: %w", path, err)
++	if err := file.Truncate(0); err != nil {
++		return err
+ 	}
+-	return &Lock{path: path}, nil
+-}
+-
+-// Release removes the lock file. Safe to call even if it no longer exists.
+-func (l *Lock) Release() error {
+-	if err := os.Remove(l.path); err != nil && !os.IsNotExist(err) {
++	if _, err := file.Seek(0, 0); err != nil {
+ 		return err
+ 	}
+-	return nil
++	_, err = file.Write(data)
++	return err
+ }
+ 
+ func readInfo(path string) (Info, error) {
+diff --git a/internal/daemonlock/lock_fallback.go b/internal/daemonlock/lock_fallback.go
+new file mode 100644
+index 0000000..311cb57
+--- /dev/null
++++ b/internal/daemonlock/lock_fallback.go
+@@ -0,0 +1,36 @@
++//go:build windows || !(linux || darwin || dragonfly || freebsd || illumos || netbsd || openbsd)
++
++package daemonlock
++
++import (
++	"fmt"
++	"os"
++)
++
++const flockSupported = false
++
++// Platforms without syscall.Flock in this package, including Windows,
++// keep the original PID liveness behavior: a lock naming a dead PID is
++// reclaimed, a lock naming a live PID is held.
++func acquire(path string) (*Lock, error) {
++	if existing, err := readInfo(path); err == nil && processAlive(existing.PID) {
++		return nil, &ErrHeld{PID: existing.PID}
++	}
++	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
++	if err != nil {
++		return nil, fmt.Errorf("open lock file %s: %w", path, err)
++	}
++	if err := writeInfo(file); err != nil {
++		_ = file.Close()
++		return nil, fmt.Errorf("write lock file %s: %w", path, err)
++	}
++	_ = file.Close()
++	return &Lock{path: path}, nil
++}
++
++func (l *Lock) release() error {
++	if err := os.Remove(l.path); err != nil && !os.IsNotExist(err) {
++		return err
++	}
++	return nil
++}
+diff --git a/internal/daemonlock/lock_flock.go b/internal/daemonlock/lock_flock.go
+new file mode 100644
+index 0000000..9feb587
+--- /dev/null
++++ b/internal/daemonlock/lock_flock.go
+@@ -0,0 +1,50 @@
++//go:build linux || darwin || dragonfly || freebsd || illumos || netbsd || openbsd
++
++package daemonlock
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"syscall"
++)
++
++const flockSupported = true
++
++func acquire(path string) (*Lock, error) {
++	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
++	if err != nil {
++		return nil, fmt.Errorf("open lock file %s: %w", path, err)
++	}
++	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
++		_ = file.Close()
++		if errors.Is(err, syscall.EWOULDBLOCK) {
++			info, readErr := readInfo(path)
++			if readErr != nil {
++				return nil, &ErrHeld{}
++			}
++			return nil, &ErrHeld{PID: info.PID}
++		}
++		return nil, fmt.Errorf("flock lock file %s: %w", path, err)
++	}
++	if err := writeInfo(file); err != nil {
++		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
++		_ = file.Close()
++		return nil, fmt.Errorf("write lock file %s: %w", path, err)
++	}
++	return &Lock{path: path, file: file}, nil
++}
++
++func (l *Lock) release() error {
++	if l.file == nil {
++		return nil
++	}
++	file := l.file
++	l.file = nil
++	unlockErr := syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
++	closeErr := file.Close()
++	if unlockErr != nil {
++		return unlockErr
++	}
++	return closeErr
++}
+diff --git a/internal/daemonlock/lock_test.go b/internal/daemonlock/lock_test.go
+index 5ac84bd..5c555f5 100644
+--- a/internal/daemonlock/lock_test.go
++++ b/internal/daemonlock/lock_test.go
+@@ -2,10 +2,12 @@ package daemonlock
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
+ 	"testing"
++	"time"
+ )
+ 
+ func TestTryAcquire_FreshLock(t *testing.T) {
+@@ -30,18 +32,26 @@ func TestTryAcquire_FreshLock(t *testing.T) {
+ 	if err := lock.Release(); err != nil {
+ 		t.Fatalf("Release: %v", err)
+ 	}
+-	if _, err := os.Stat(path); !os.IsNotExist(err) {
+-		t.Fatalf("lock file still exists after Release")
++	// The file may remain; what matters is that the next acquirer gets it.
++	again, err := TryAcquire(path)
++	if err != nil {
++		t.Fatalf("TryAcquire after Release: %v", err)
++	}
++	if err := again.Release(); err != nil {
++		t.Fatalf("second Release: %v", err)
+ 	}
+ }
+ 
+ func TestTryAcquire_HeldByLiveProcess(t *testing.T) {
+ 	path := filepath.Join(t.TempDir(), "daemon.lock")
+ 
+-	// Our own PID is guaranteed live for the duration of this test.
+-	writeLockFile(t, path, os.Getpid())
++	holder, err := TryAcquire(path)
++	if err != nil {
++		t.Fatalf("holder TryAcquire: %v", err)
++	}
++	defer func() { _ = holder.Release() }()
+ 
+-	_, err := TryAcquire(path)
++	_, err = TryAcquire(path)
+ 	var held *ErrHeld
+ 	if !errors.As(err, &held) {
+ 		t.Fatalf("TryAcquire = %v, want *ErrHeld", err)
+@@ -51,6 +61,26 @@ func TestTryAcquire_HeldByLiveProcess(t *testing.T) {
+ 	}
+ }
+ 
++func TestTryAcquire_ReclaimsStaleLockWithReusedPID(t *testing.T) {
++	if !flockSupported {
++		t.Skip("flock is not supported on this platform")
++	}
++	path := filepath.Join(t.TempDir(), "daemon.lock")
++
++	// A previous container incarnation was PID 1 and died without
++	// releasing; the new daemon is PID 1 again. The recorded PID is
++	// live (it is us), but no live holder owns the lock, so startup
++	// must reclaim it instead of refusing.
++	writeLockFile(t, path, 1)
++	writeLockFile(t, path, os.Getpid())
++
++	lock, err := TryAcquire(path)
++	if err != nil {
++		t.Fatalf("TryAcquire should reclaim a stale lock with a reused PID, got: %v", err)
++	}
++	defer func() { _ = lock.Release() }()
++}
++
+ func TestTryAcquire_ReclaimsStaleLock(t *testing.T) {
+ 	path := filepath.Join(t.TempDir(), "daemon.lock")
+ 
+@@ -72,6 +102,95 @@ func TestTryAcquire_ReclaimsStaleLock(t *testing.T) {
+ 	}
+ }
+ 
++func TestTryAcquire_CrossProcessContention(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "daemon.lock")
++	ready := filepath.Join(dir, "ready")
++	release := filepath.Join(dir, "release")
++	cmd := exec.Command(os.Args[0], "-test.run=^TestDaemonLockHelperProcess$")
++	cmd.Env = append(os.Environ(),
++		"AKHO_DAEMONLOCK_HELPER=1",
++		"AKHO_DAEMONLOCK_PATH="+path,
++		"AKHO_DAEMONLOCK_READY="+ready,
++		"AKHO_DAEMONLOCK_RELEASE="+release,
++	)
++	if err := cmd.Start(); err != nil {
++		t.Fatalf("start helper process: %v", err)
++	}
++	waited := false
++	defer func() {
++		_ = os.WriteFile(release, []byte("release"), 0o600)
++		if !waited {
++			_ = cmd.Wait()
++		}
++	}()
++	deadline := time.Now().Add(10 * time.Second)
++	for {
++		if _, err := os.Stat(ready); err == nil {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("helper process did not acquire the lock")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	_, err := TryAcquire(path)
++	var held *ErrHeld
++	if !errors.As(err, &held) {
++		t.Fatalf("TryAcquire while helper holds lock = %v, want *ErrHeld", err)
++	}
++	if held.PID != cmd.Process.Pid {
++		t.Fatalf("ErrHeld.PID = %d, want helper PID %d", held.PID, cmd.Process.Pid)
++	}
++
++	if err := os.WriteFile(release, []byte("release"), 0o600); err != nil {
++		t.Fatalf("signal helper release: %v", err)
++	}
++	if err := cmd.Wait(); err != nil {
++		t.Fatalf("helper process: %v", err)
++	}
++	waited = true
++	lock, err := TryAcquire(path)
++	if err != nil {
++		t.Fatalf("TryAcquire after helper release: %v", err)
++	}
++	if err := lock.Release(); err != nil {
++		t.Fatalf("Release: %v", err)
++	}
++}
++
++func TestDaemonLockHelperProcess(t *testing.T) {
++	if os.Getenv("AKHO_DAEMONLOCK_HELPER") != "1" {
++		return
++	}
++	lock, err := TryAcquire(os.Getenv("AKHO_DAEMONLOCK_PATH"))
++	if err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(2)
++	}
++	if err := os.WriteFile(os.Getenv("AKHO_DAEMONLOCK_READY"), []byte("ready"), 0o600); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(2)
++	}
++	deadline := time.Now().Add(30 * time.Second)
++	for {
++		if _, err := os.Stat(os.Getenv("AKHO_DAEMONLOCK_RELEASE")); err == nil {
++			break
++		}
++		if time.Now().After(deadline) {
++			fmt.Fprintln(os.Stderr, "timed out waiting for release")
++			os.Exit(2)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if err := lock.Release(); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(2)
++	}
++	os.Exit(0)
++}
++
+ func writeLockFile(t *testing.T, path string, pid int) {
+ 	t.Helper()
+ 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

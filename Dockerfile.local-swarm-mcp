@@ -3,9 +3,10 @@
 FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 ARG LOCAL_SWARM_COMMIT=72d8ac9ed53abc8a9293183190078c58a2037112
 COPY patches/local-swarm-mcp-allow-agent-tasks.patch /tmp/allow-agent-tasks.patch
+COPY patches/local-swarm-mcp-daemon-lock-flock.patch /tmp/daemon-lock-flock.patch
 RUN apk add --no-cache git ca-certificates \
  && git clone https://github.com/jhonsferg/local-swarm-mcp.git /src \
- && cd /src && git checkout --detach "${LOCAL_SWARM_COMMIT}" && git apply /tmp/allow-agent-tasks.patch \
+ && cd /src && git checkout --detach "${LOCAL_SWARM_COMMIT}" && git apply /tmp/allow-agent-tasks.patch && git apply /tmp/daemon-lock-flock.patch \
  && CGO_ENABLED=0 go build -trimpath -o /out/local-swarm-mcp ./cmd/local-swarm-mcp \
  && cp LICENSE /out/LICENSE.local-swarm-mcp
 
