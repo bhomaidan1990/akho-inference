@@ -238,6 +238,7 @@ Dry run first:
 python3 scripts/pressure_eviction.py --dry-run \
   --victim victim-slug --pressure pressure-slug \
   --victim-priority 1 --pressure-priority 10 --capacity-instances 1 \
+  --vram-budget-mib 1024 --victim-vram-mib 900 --pressure-vram-mib 900 \
   --output pressure-eviction-evidence.json
 ```
 
@@ -253,6 +254,7 @@ python3 scripts/pressure_eviction.py --confirm-pressure \
   --base-url http://127.0.0.1:18888 \
   --victim victim-slug --pressure pressure-slug \
   --victim-priority 1 --pressure-priority 10 --capacity-instances 1 \
+  --vram-budget-mib 1024 --victim-vram-mib 900 --pressure-vram-mib 900 \
   --output pressure-eviction-evidence.json
 ```
 
@@ -261,7 +263,7 @@ never go to public hosts, both Instances discovered, exact slug state
 matches with no fallback, victim warm and READY, active streaming victim
 first non-empty content chunk proven before pressure, victim READY immediately before pressure, pressure Instance READY by exact slug, active request completes, pressure
 request succeeds, victim state becomes strictly UNLOADED or EVICTED with
-exact victim slug in strict EVICTED state, cause evidence naming resource pressure, capacity, VRAM or memory eviction without idle, manual stop or timeout, pressure and eviction timing, VRAM snapshots before, victim ready, active, after pressure and after eviction, victim reload timing to READY, and cleanup restores both Instances to their initial states. UNLOADED, STOPPED and IDLE do not prove eviction. Redirects are never followed, so inference and management keys cannot cross origin, host or scheme downgrade. Evidence
+exact victim slug in strict EVICTED state, cause evidence naming resource pressure, capacity, VRAM or memory eviction without idle, manual stop or timeout, pressure and eviction timing, VRAM snapshots before, victim ready, active, after pressure and after eviction, victim reload timing to READY, and cleanup restores both Instances to their exact initial states, with STOPPED, IDLE, UNLOADED and EVICTED not interchangeable. UNLOADED, STOPPED and IDLE do not prove eviction. Active SSE must end with data: [DONE], premature EOF fails. Initial and post-pressure causes and transition markers are compared, so a stale last_transition_reason cannot pass. VRAM budget and both Instance estimates must be positive integers and are rejected before any network request otherwise. Redirects are never followed, so inference and management keys cannot cross origin, host or scheme downgrade. Evidence
 records priority, VRAM budget or capacity, and GPU resource snapshots.
 Anything else is FAIL. Mock and dry-run results are not live proof. Record
 the JSON evidence, exact Instance settings, and cleanup state in issue #3.

@@ -16,6 +16,10 @@ class Handler(BaseHTTPRequestHandler):
     active_done = False
     pressure_seen = False
     reloaded = False
+    omit_done = False
+    cleanup_final_state = None
+    initial_cause = None
+    stale_cause = False
 
     def log_message(self, *args):
         pass
@@ -47,18 +51,21 @@ class Handler(BaseHTTPRequestHandler):
             if slug == "victim" and Handler.pressure_seen and Handler.active_done and not Handler.reloaded:
                 Handler.victim_state = "EVICTED"
             state = Handler.victim_state if slug == "victim" else Handler.pressure_state
-            cause = "resource pressure capacity" if slug == "victim" and state == "EVICTED" else None
-            self.send_json({"instance_id": slug + "-id", "state": state, "eviction_reason": cause})
+            cause = "resource pressure capacity" if slug == "victim" and state == "EVICTED" else Handler.initial_cause
+            marker = 1 if Handler.stale_cause or state != "EVICTED" else 2
+            self.send_json({"instance_id": slug + "-id", "state": state, "eviction_reason": cause,
+                            "transition_id": marker})
         else:
             self.send_json({"error": "not found"}, 404)
 
     def do_POST(self):
         if self.path in ("/api/instances/victim/stop", "/api/instances/pressure/stop"):
             slug = self.path.split("/")[3]
+            final = Handler.cleanup_final_state or "UNLOADED"
             if slug == "victim":
-                Handler.victim_state = "UNLOADED"
+                Handler.victim_state = final
             else:
-                Handler.pressure_state = "UNLOADED"
+                Handler.pressure_state = final
             self.send_json({"slug": slug, "state": "UNLOADED"})
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -73,7 +80,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
                 self.wfile.flush()
                 time.sleep(0.05)
-            self.wfile.write(b"data: [DONE]\n\n")
+            if not Handler.omit_done:
+                self.wfile.write(b"data: [DONE]\n\n")
             Handler.active_done = True
             return
         if model == "victim":
@@ -138,6 +146,10 @@ class PressureEvictionTest(unittest.TestCase):
         Handler.active_done = False
         Handler.pressure_seen = False
         Handler.reloaded = False
+        Handler.omit_done = False
+        Handler.cleanup_final_state = None
+        Handler.initial_cause = None
+        Handler.stale_cause = False
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -179,6 +191,7 @@ class PressureEvictionTest(unittest.TestCase):
             self.assertNotIn("management-test", json.dumps(evidence))
             self.assertEqual(evidence["checks"]["active_first_chunk_before_pressure"], "PASS")
             self.assertEqual(evidence["checks"]["victim_not_evicted_while_active"], "PASS")
+            self.assertEqual(evidence["checks"]["victim_eviction_cause_new_transition"], "PASS")
             self.assertEqual(evidence["checks"]["victim_eviction_cause_evidence"], "PASS")
             self.assertEqual(evidence["checks"]["cleanup_restore_state"], "PASS")
             self.assertEqual(Handler.victim_state, "UNLOADED")
@@ -192,6 +205,69 @@ class PressureEvictionTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+    def run_mock(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        os.environ["TEST_INFERENCE_KEY"] = "inference-test"
+        os.environ["TEST_MANAGEMENT_KEY"] = "management-test"
+        args = SimpleNamespace(
+            base_url="http://127.0.0.1:%d" % server.server_port, victim="victim", pressure="pressure",
+            status_url_template="http://127.0.0.1:%d/api/instances/{slug}" % server.server_port,
+            stop_url_template="http://127.0.0.1:%d/api/instances/{slug}/stop" % server.server_port,
+            inference_key_env="TEST_INFERENCE_KEY", management_key_env="TEST_MANAGEMENT_KEY",
+            timeout=10, eviction_timeout=2, poll_interval=0.01, active_lead_seconds=0.01,
+            active_max_tokens=64, victim_priority=1, pressure_priority=10,
+            vram_budget_mib=1024, victim_vram_mib=900, pressure_vram_mib=900,
+            capacity_instances=1, confirm_pressure=True, dry_run=False)
+        original = pressure_eviction.resource_snapshot
+        pressure_eviction.resource_snapshot = lambda: {"gpu": "mock", "vram_used_mib": 900,
+            "vram_total_mib": 8192, "utilization_percent": 10}
+        try:
+            return pressure_eviction.run(args)
+        finally:
+            pressure_eviction.resource_snapshot = original
+            server.shutdown(); server.server_close()
+
+    def reset_handler(self):
+        Handler.victim_state = "UNLOADED"; Handler.pressure_state = "UNLOADED"
+        Handler.active_done = False; Handler.pressure_seen = False; Handler.reloaded = False
+        Handler.omit_done = False; Handler.cleanup_final_state = None
+        Handler.initial_cause = None; Handler.stale_cause = False
+
+    def test_premature_sse_eof_fails(self):
+        self.reset_handler(); Handler.omit_done = True
+        evidence, code = self.run_mock()
+        self.assertEqual(code, 1)
+        self.assertEqual(evidence["checks"]["active_request_protected"], "FAIL")
+
+    def test_cleanup_exact_initial_state(self):
+        for final in ("STOPPED", "IDLE", "EVICTED"):
+            self.reset_handler(); Handler.cleanup_final_state = final
+            evidence, code = self.run_mock()
+            self.assertEqual(code, 1, final)
+            self.assertEqual(evidence["checks"]["cleanup_restore_state"], "FAIL", final)
+
+    def test_stale_cause_fails_new_transition(self):
+        self.reset_handler(); Handler.initial_cause = "resource pressure capacity"; Handler.stale_cause = True
+        evidence, code = self.run_mock()
+        self.assertEqual(code, 1)
+        self.assertEqual(evidence["checks"]["victim_eviction_cause_new_transition"], "FAIL")
+
+    def test_vram_validation_before_network(self):
+        base = dict(base_url="http://127.0.0.1:1", victim="v", pressure="p",
+                    status_url_template="http://127.0.0.1:1/{slug}", stop_url_template="",
+                    timeout=1, eviction_timeout=1, poll_interval=1, active_lead_seconds=0,
+                    active_max_tokens=1, victim_priority=1, pressure_priority=2,
+                    capacity_instances=1)
+        for budget, victim, pressure in ((None,900,900),(0,900,900),(-1,900,900),
+                                         (1024,None,900),(1024,0,900),(1024,900,None),
+                                         (1024,900,0),(1024,900.5,900),(1024,True,900)):
+            args = SimpleNamespace(**base, vram_budget_mib=budget,
+                                   victim_vram_mib=victim, pressure_vram_mib=pressure)
+            with self.assertRaises(ValueError):
+                pressure_eviction.validate_config(args)
 
 
 if __name__ == "__main__":

@@ -91,6 +91,20 @@ def extract_cause(payload, slug):
     return None
 
 
+def extract_transition_marker(payload, slug):
+    item = extract_instance(payload, slug)
+    if item is None:
+        return None
+    sources = [item, item.get("runtime") if isinstance(item.get("runtime"), dict) else {}]
+    for source in sources:
+        for key in ("transition_id", "state_transition_id", "last_transition_at",
+                    "transition_at", "state_changed_at", "updated_at", "revision"):
+            value = source.get(key)
+            if isinstance(value, (str, int)) and str(value).strip():
+                return str(value)
+    return None
+
+
 def cause_proves_pressure(cause):
     if not cause:
         return False
@@ -149,12 +163,14 @@ class Client:
                     empty_chunks = 0
                     error_events = 0
                     first_chunk_at = None
+                    done_seen = False
                     for raw in response:
                         line = raw.decode("utf-8", "replace").strip()
                         if not line.startswith("data:"):
                             continue
                         payload = line[5:].strip()
                         if payload == "[DONE]":
+                            done_seen = True
                             break
                         try:
                             event = json.loads(payload)
@@ -176,7 +192,8 @@ class Client:
                                 on_first_chunk(first_chunk_at)
                         chunks.append(content)
                     return {
-                        "ok": bool(chunks) and error_events == 0,
+                        "ok": bool(chunks) and error_events == 0 and done_seen,
+                        "done_seen": done_seen,
                         "status": response.status,
                         "seconds": time.monotonic() - started,
                         "first_chunk_seconds": first_chunk_at,
@@ -232,6 +249,7 @@ class Client:
         body = result.get("body") if result["ok"] else None
         state = extract_state(body, slug)
         cause = extract_cause(body, slug)
+        marker = extract_transition_marker(body, slug)
         if state is None and isinstance(body, dict) and body.get("slug") == slug and body.get("id"):
             runtime = self.request("GET", url.rstrip("/") + "/runtime", self.management_key)
             runtime_body = runtime.get("body") if runtime["ok"] else None
@@ -241,9 +259,11 @@ class Client:
                 merged["slug"] = slug
                 state = extract_state(merged, slug)
                 cause = extract_cause(merged, slug)
+                marker = extract_transition_marker(merged, slug)
                 result = runtime
         detail = {k: v for k, v in result.items() if k != "body"}
-        detail.update({"matched_slug": slug if state is not None else None, "cause": cause})
+        detail.update({"matched_slug": slug if state is not None else None, "cause": cause,
+                       "transition_marker": marker})
         return state, detail
 
     def stop_instance(self, slug):
@@ -294,9 +314,12 @@ def validate_config(args):
     capacity = getattr(args, "capacity_instances", None)
     if capacity is not None and capacity != 1:
         raise ValueError("capacity_instances must be 1 for this proof")
-    if capacity is None:
-        if not budget or not victim_vram or not pressure_vram or budget >= victim_vram + pressure_vram:
-            raise ValueError("provide capacity_instances=1 or a VRAM budget smaller than victim plus pressure VRAM")
+    for name, value in (("vram_budget_mib", budget), ("victim_vram_mib", victim_vram),
+                        ("pressure_vram_mib", pressure_vram)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(name + " must be a positive integer")
+    if budget >= victim_vram + pressure_vram:
+        raise ValueError("VRAM budget must be smaller than victim plus pressure VRAM")
 
 
 def run(args):
@@ -353,6 +376,8 @@ def run(args):
                     args.status_url_template, args.timeout,
                     getattr(args, "stop_url_template", ""))
     initial_states = {}
+    initial_causes = {}
+    initial_markers = {}
     cleanup_done = False
 
     def restore_state(slug, desired):
@@ -361,15 +386,12 @@ def run(args):
         if desired in READY and current not in READY:
             result = client.chat(slug, "Reply with the single word: ready")
             event("cleanup_reload", {"slug": slug, "result": public_result(result)})
-        elif desired in UNLOADED and current not in UNLOADED:
+        elif desired not in READY and current != desired:
             result = client.stop_instance(slug)
             event("cleanup_stop", {"slug": slug, "result": result})
-        elif desired not in READY and desired not in UNLOADED:
-            event("cleanup_unknown_initial_state", {"slug": slug, "desired": desired})
-            return False
         restored, detail = client.instance_state(slug)
         event("cleanup_state_after_restore", {"slug": slug, "state": restored, "desired": desired, "request": detail})
-        return (restored in READY) if desired in READY else (restored in UNLOADED)
+        return restored == desired
 
     def cleanup():
         nonlocal cleanup_done
@@ -409,7 +431,10 @@ def run(args):
     for slug in (args.victim, args.pressure):
         state, detail = client.instance_state(slug)
         initial_states[slug] = state
-        event("initial_state", {"slug": slug, "state": state, "request": detail})
+        initial_causes[slug] = detail.get("cause")
+        initial_markers[slug] = detail.get("transition_marker")
+        event("initial_state", {"slug": slug, "state": state, "cause": detail.get("cause"),
+                                "transition_marker": detail.get("transition_marker"), "request": detail})
     if not check("initial_states_exact_slug", all(state is not None for state in initial_states.values())):
         return finish(1)
 
@@ -491,10 +516,13 @@ def run(args):
     deadline = time.monotonic() + args.eviction_timeout
     evicted_state = None
     eviction_cause = None
+    eviction_marker = None
     while time.monotonic() < deadline:
         evicted_state, status_result = client.instance_state(args.victim)
         eviction_cause = status_result.get("cause")
-        event("victim_state_poll", {"state": evicted_state, "cause": eviction_cause, "request": status_result})
+        eviction_marker = status_result.get("transition_marker")
+        event("victim_state_poll", {"state": evicted_state, "cause": eviction_cause,
+                                    "transition_marker": eviction_marker, "request": status_result})
         if evicted_state == "EVICTED":
             evidence["timing"]["eviction_observed_after_pressure_seconds"] = time.monotonic() - pressure_started
             evidence["timing"]["eviction_observed_after_pressure_finished_seconds"] = time.monotonic() - pressure_finished
@@ -504,6 +532,16 @@ def run(args):
     check("victim_evicted_under_pressure", evicted_state == "EVICTED")
     check("victim_eviction_cause_evidence", cause_proves_pressure(eviction_cause))
     check("victim_eviction_strict_state_and_cause", eviction_state_ok(evicted_state, eviction_cause))
+    cause_is_new = bool(eviction_cause) and (
+        eviction_cause != initial_causes.get(args.victim)
+        or (eviction_marker is not None and eviction_marker != initial_markers.get(args.victim)))
+    evidence["eviction_cause_evidence"] = {
+        "initial_cause": initial_causes.get(args.victim),
+        "initial_transition_marker": initial_markers.get(args.victim),
+        "post_pressure_cause": eviction_cause,
+        "post_pressure_transition_marker": eviction_marker,
+    }
+    check("victim_eviction_cause_new_transition", cause_is_new)
     vram_points = [evidence["resources"].get(name, {}).get("vram_used_mib")
                    for name in ("before", "victim_ready", "active_before_pressure",
                                 "after_pressure", "after_eviction_poll")]
