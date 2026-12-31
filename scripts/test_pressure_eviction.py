@@ -81,10 +81,11 @@ class Handler(BaseHTTPRequestHandler):
             if Handler.pressure_seen:
                 Handler.reloaded = True
         if model == "pressure":
+            if not Handler.active_done:
+                self.send_json({"error": "active victim protected"}, 503)
+                return
             Handler.pressure_seen = True
             Handler.pressure_state = "READY"
-            while not Handler.active_done:
-                time.sleep(0.01)
         self.send_json({"choices": [{"message": {"content": "ready"}}]})
 
 
@@ -177,6 +178,7 @@ class PressureEvictionTest(unittest.TestCase):
             self.assertNotIn("inference-test", json.dumps(evidence))
             self.assertNotIn("management-test", json.dumps(evidence))
             self.assertEqual(evidence["checks"]["active_first_chunk_before_pressure"], "PASS")
+            self.assertEqual(evidence["checks"]["victim_not_evicted_while_active"], "PASS")
             self.assertEqual(evidence["checks"]["victim_eviction_cause_evidence"], "PASS")
             self.assertEqual(evidence["checks"]["cleanup_restore_state"], "PASS")
             self.assertEqual(Handler.victim_state, "UNLOADED")

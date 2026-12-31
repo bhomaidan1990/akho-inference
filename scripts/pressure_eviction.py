@@ -473,6 +473,16 @@ def run(args):
     event("active_finished", public_result(active_result))
     check("active_request_protected", bool(active_result.get("ok")) and active_result.get("chunks", 0) > 0
           and active_result.get("first_chunk_seconds") is not None)
+    if not pressure["ok"]:
+        state, detail = client.instance_state(args.victim)
+        event("victim_state_after_active_before_pressure_retry", {"state": state, "request": detail})
+        check("victim_not_evicted_while_active", state in READY)
+        pressure_started = time.monotonic()
+        pressure = client.chat(args.pressure, "Reply with the single word: pressure")
+        pressure_finished = time.monotonic()
+        evidence["timing"]["pressure_retry_seconds"] = pressure_finished - pressure_started
+        event("pressure_chat_retry_after_active", public_result(pressure))
+        evidence["resources"]["after_pressure_retry"] = resource_snapshot()
     check("pressure_request_succeeded", pressure["ok"])
     pressure_state, pressure_detail = client.instance_state(args.pressure)
     event("pressure_state_after_request", {"state": pressure_state, "request": pressure_detail})
