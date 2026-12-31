@@ -10,7 +10,7 @@ RUN apk add --no-cache git ca-certificates \
  && cp LICENSE /out/LICENSE.local-swarm-mcp
 
 FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
-RUN apk add --no-cache ca-certificates \
+RUN apk add --no-cache ca-certificates wget \
  && addgroup -S swarm && adduser -S swarm -G swarm \
  && mkdir -p /data && chown swarm:swarm /data
 COPY --from=build /out/local-swarm-mcp /usr/local/bin/local-swarm-mcp
