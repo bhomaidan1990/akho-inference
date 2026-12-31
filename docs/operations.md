@@ -410,9 +410,11 @@ PASS above, strict EVICTED state FAIL, issue #3 stays open.
 
 Only the daemon lock is runtime state. Compose passes
 `-lock-path /tmp/daemon.lock` and mounts `/tmp` as tmpfs. The image also
-carries `patches/local-swarm-mcp-daemon-lock-flock.patch`: on Unix the
-daemon lock is a kernel-held flock and the PID recorded in the file is
-diagnostic only. A lock file left behind by a dead holder, including a
+carries `patches/local-swarm-mcp-daemon-lock-flock.patch`: on Linux,
+darwin, dragonfly, freebsd, illumos, netbsd, and openbsd the daemon lock
+is a kernel-held flock and the PID recorded in the file is diagnostic
+only. Windows and other platforms without `syscall.Flock` keep the PID
+liveness fallback. A lock file left behind by a dead holder, including a
 previous container incarnation whose PID 1 the new daemon reuses after a
 same-container restart, carries no flock and is reclaimed at startup. A
 genuinely live holder keeps the flock and is still reported as a

@@ -15,6 +15,7 @@ if grep -q allow-agent-tasks Dockerfile.local-swarm-mcp && test -f patches/local
 check 'HOME: /data/home' "swarm home state is persistent"
 check '/tmp/daemon.lock' "swarm daemon lock is runtime-only"
 if grep -q daemon-lock-flock Dockerfile.local-swarm-mcp && test -f patches/local-swarm-mcp-daemon-lock-flock.patch; then echo "PASS daemon lock flock patch applied in image build"; else echo "FAIL daemon lock flock patch missing"; fail=1; fi
+if grep -Fq "//go:build linux || darwin || dragonfly || freebsd || illumos || netbsd || openbsd" patches/local-swarm-mcp-daemon-lock-flock.patch && grep -Fq "//go:build windows || !(linux || darwin || dragonfly || freebsd || illumos || netbsd || openbsd)" patches/local-swarm-mcp-daemon-lock-flock.patch && ! grep -Fq "+//go:build !windows" patches/local-swarm-mcp-daemon-lock-flock.patch; then echo "PASS daemon lock flock build constraint is platform-scoped"; else echo "FAIL daemon lock flock build constraint is too broad"; fail=1; fi
 check 'max-concurrent-per-backend' "swarm concurrency cap configured"
 if grep -q 'spawn_agent_task\|mcp_servers' "$compose_file" config/local-swarm/config.example.yaml; then
   echo "FAIL downstream agent access present"; fail=1
