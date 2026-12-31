@@ -212,6 +212,184 @@ ports only, no mock backend.
 - Cleanup PASS: qualification containers and network removed, GPU back to
   7 MiB, Akho gateway 200, Ollama idle.
 
+## Resource-pressure eviction proof
+
+Genuine upstream eviction PASS, strict EVICTED state FAIL, on Alienware
+GTX 1070, driver 580.196.11, pinned official LlamaRack v1.0.3, on
+2026-12-31. The harness is `scripts/pressure_eviction.py`, with mock
+coverage in `scripts/test_pressure_eviction.py`.
+
+Upstream source finding: LlamaRack v1.0.3 and current upstream main expose
+runtime states UNLOADED, STARTING, LOADING, READY, DRAINING, STOPPING and
+FAILED. There is no EVICTED runtime state. Genuine resource-pressure
+eviction drains and stops the victim to UNLOADED and writes the exact
+manager log line `evicted for resource pressure`. The harness therefore
+records `victim_genuine_upstream_eviction` separately from the strict
+`victim_evicted_under_pressure` EVICTED-state check. Genuine PASS requires
+pressure success, pressure Instance READY, active victim protected and
+completed with `data: [DONE]`, victim UNLOADED or EVICTED, and a new exact
+manager eviction log marker that was absent before pressure. Strict
+EVICTED remains FAIL on the official image, so issue #3 stays open and
+merge stays held until Belal accepts UNLOADED plus the new exact manager
+log as the upstream proof, or directs a patched LlamaRack image.
+
+Eligibility zero root cause: upstream candidates must be READY,
+eviction_enabled, idle with zero pending plus active demand, and credited
+with reclaimable resources on the target GPU. Priority ranks candidates,
+it does not create eligibility. Always-on with eviction enabled can yield,
+always-on with eviction disabled is protected. If credited victims cannot
+cover the shortfall, upstream selects no plan and reports eligible victims
+can free only 0. Active victims are correctly protected. Admission uses
+estimated demand and the VRAM reserve, not only actual process VRAM.
+
+Live recipe that passed, isolated loopback 127.0.0.1:18889, external fleet
+worker already using 1069 MiB: start the low-priority eviction-enabled
+victim first, context 4096, manual CUDA0. Start six high-priority
+eviction-disabled protected fillers, context 512, manual CUDA0. GPU used
+7151 MiB. Pressure Instance normal priority, eviction enabled, context
+4096. While the victim stream was active, pressure returned 503, need
+1417976320 more bytes, eligible eviction victims can free only 0, victim
+stayed READY. After the active stream finished with DONE, pressure retry
+returned 200, victim moved READY to UNLOADED, new manager log
+`evicted for resource pressure` appeared, pressure Instance READY, victim
+reload returned 200 and READY. Cleanup deleted all created Instances and
+GPU returned to the external 1069 MiB baseline. Evidence on Alienware:
+`~/workspace/akho-eviction-live-20261231/eviction-live-evidence.json` and
+`pressure-eviction-harness-evidence.json`. Harness checks: genuine
+upstream eviction PASS, cause and new transition PASS, active protection
+PASS, pressure PASS, reload PASS, cleanup exact state PASS, strict EVICTED
+FAIL, overall FAIL only for the strict state gate.
+
+Earlier strict rerun `63-pressure-eviction.json` remains a genuine FAIL
+for that setup: four protected fillers plus victim used 4549 MiB, pressure
+during active and retry after active returned 503, eligible victims free
+0, no eviction. It is superseded by the recipe above, not deleted.
+
+Prepare two distinct evictable Instances in an isolated LlamaRack project:
+a lower-priority victim and a higher-priority pressure Instance. Use a VRAM
+budget or Instance limit that cannot keep both resident, always-on disabled,
+idle unload longer than the test, autoload enabled, and active-request
+protection enabled. Do not disturb Ollama or the main Akho stack. Management
+stays on loopback, and inference and management credentials stay separate in
+local environment variables, never in evidence or git.
+
+The management status route is explicit because it must match the deployed
+LlamaRack build. Set `LLAMARACK_INSTANCE_STATUS_URL_TEMPLATE` to the loopback
+management URL containing `{slug}`, after confirming it in that build. The
+harness accepts a state at `state`, `status`, `runtime_state`, or
+`runtime.state`, including inside an Instance list matched by slug.
+
+Dry run first:
+
+```sh
+python3 scripts/pressure_eviction.py --dry-run \
+  --victim victim-slug --pressure pressure-slug \
+  --victim-priority 1 --pressure-priority 10 --capacity-instances 1 \
+  --vram-budget-mib 1024 --victim-vram-mib 900 --pressure-vram-mib 900 \
+  --output pressure-eviction-evidence.json
+```
+
+Live run, only in the isolated project and only after confirming the GPU is
+free:
+
+```sh
+LLAMARACK_INFERENCE_API_KEY=... \
+LLAMARACK_MANAGEMENT_API_KEY=... \
+LLAMARACK_INSTANCE_STATUS_URL_TEMPLATE='http://127.0.0.1:18888/.../{slug}' \
+LLAMARACK_INSTANCE_STOP_URL_TEMPLATE='http://127.0.0.1:18888/.../{slug}/stop' \
+python3 scripts/pressure_eviction.py --confirm-pressure \
+  --base-url http://127.0.0.1:18888 \
+  --victim victim-slug --pressure pressure-slug \
+  --victim-priority 1 --pressure-priority 10 --capacity-instances 1 \
+  --vram-budget-mib 1024 --victim-vram-mib 900 --pressure-vram-mib 900 \
+  --output pressure-eviction-evidence.json
+```
+
+PASS requires all of: private base, status, and stop URLs so credentials
+never go to public hosts, both Instances discovered, exact slug state
+matches with no fallback, victim warm and READY, active streaming victim
+first non-empty content chunk proven before pressure, victim READY immediately before pressure, pressure Instance READY by exact slug, active request completes, pressure
+request succeeds, victim genuine upstream eviction with a new exact manager log marker, strict EVICTED state recorded separately, cause evidence naming resource pressure, capacity, VRAM or memory eviction without idle, manual stop or timeout, pressure and eviction timing, VRAM snapshots before, victim ready, active, after pressure and after eviction, victim reload timing to READY, and cleanup restores both Instances to their exact initial states, with STOPPED, IDLE, UNLOADED and EVICTED not interchangeable. UNLOADED alone does not prove eviction, it needs the new exact manager log marker. STOPPED and IDLE do not prove eviction. Active SSE must end with data: [DONE], premature EOF fails. Initial and post-pressure causes and transition markers are compared, so a stale last_transition_reason cannot pass. VRAM budget and both Instance estimates must be positive integers and are rejected before any network request otherwise. Redirects are never followed, so inference and management keys cannot cross origin, host or scheme downgrade. Evidence
+records priority, VRAM budget or capacity, and GPU resource snapshots.
+Anything else is FAIL. Mock and dry-run results are not live proof. Record
+the JSON evidence, exact Instance settings, and cleanup state in issue #3.
+## Per-GPU scheduling and Akho pressure orchestration
+
+Genuine upstream eviction is proven above, strict EVICTED state is not
+exposed upstream. Akho-side orchestration remains in
+`scripts/gpu_scheduling.py`, with mock coverage in
+`scripts/test_gpu_scheduling.py`. It does not close issue #3 and does not
+weaken the strict EVICTED proof in `scripts/pressure_eviction.py`.
+
+Scheduling is per GPU device within an endpoint. One machine may expose
+many GPUs: device identity, VRAM capacity, queue, placement, affinity and
+unload decisions are keyed by endpoint plus device, discovered live from
+the LlamaRack hardware API and nvidia-smi, merged by index with the
+LlamaRack device id as canonical placement identity. Count, index or
+total VRAM mismatch fails closed. No device name or count is hardcoded.
+
+Many agents may run at once on one GPU. Agents sharing one resident
+Instance are admitted against its parallel slots and context capacity
+with no extra VRAM. Agents on different resident Instances are admitted
+against per-device VRAM accounting: discovered total, reserve, optional
+per-device budget cap, discovered used VRAM and resident allocations.
+The priority queue is per device, ordered by priority with aging against
+starvation and a served-group fairness penalty, so a blocked queue on
+one GPU never blocks another GPU. Placement prefers strict affinity
+devices when set, otherwise the best-fitting device with capacity, and
+multi-device requests need capacity on every target device. A resident Instance spanning GPUs frees its per-device allocation on every occupied GPU when unloaded, live spanning placement requires per-device VRAM evidence, and strict affinity reuse requires the exact resident device set.
+
+An Instance is unloaded only when truly idle: READY state, zero active
+agents, lower priority than the waiting request, evictable and not
+always-on. Active agents are never unloaded; the waiting request queues
+with reason active_agents_protected. The unload is issued through the
+management stop API and recorded as actor akho_orchestrator, cause
+akho_pressure_orchestration, expected and observed state UNLOADED, with
+the upstream reported cause and transition marker recorded separately.
+That is an Akho-requested unload, not upstream eviction. Upstream
+eviction is claimed only for strict EVICTED state, or UNLOADED with a
+new exact upstream manager eviction log marker, plus pressure cause. Invalid VRAM, undiscovered devices, unknown or stale state and
+cause, and active victims all fail closed with no unload and no
+admission. Priority, evictable and always-on are revalidated immediately before unload, and timed-out streaming threads are cancelled by closing their response and verified dead before cleanup. Redirects are never followed with credentials, and cleanup
+restores every Instance to its exact initial state.
+
+Live proof shape: a protected filler and a low-priority victim resident
+on the same discovered device under a per-device budget that cannot also
+hold the higher-priority pressure Instance. Two agents share the victim
+Instance and one agent runs on the filler at the same time, all streams
+ending with data: [DONE]. While victim agents are active the pressure
+request queues and nothing is unloaded. After DONE the victim is idle,
+the orchestrator unloads it, VRAM drops on the target device, two
+concurrent pressure agents succeed with the pressure Instance READY on
+the target device, a victim reload queues without priority inversion
+while pressure is resident, then pressure is released, the victim
+reloads READY on the same device, and cleanup restores exact initial
+states with the main gateway untouched.
+
+Live PASS on Alienware GTX 1070 Max-Q, 2026-12-31, isolated loopback
+project on 127.0.0.1:18889, pinned LlamaRack v1.0.3, evidence
+02-gpu-scheduling-evidence.json, 40 of 40 checks PASS. Generic discovery
+merged the hardware API and nvidia-smi into one device, CUDA0 index 0,
+8192 MiB total, 7 MiB used at baseline. Protected filler plus
+low-priority victim resident used 1821 MiB against a 2400 MiB
+per-device budget, effective free 579 MiB. Two agents sharing the
+victim Instance and one agent on the filler streamed concurrently, 51
+content chunks each, all ending with data: [DONE]. The pressure request
+queued with active_agents_protected and no unload while victim agents
+were active. After DONE, the Akho-requested unload moved the victim
+READY to UNLOADED with cause akho_pressure_orchestration, upstream
+reported cause and marker absent, classification
+akho_requested_unload, upstream eviction not claimed. VRAM on CUDA0
+dropped 906 MiB, 1821 to 915 MiB, filler stayed READY. Two concurrent
+pressure agents succeeded, pressure Instance READY on CUDA0 at 1821 MiB.
+Victim reload queued without priority inversion, then after pressure
+release the victim reloaded READY on CUDA0. Cleanup restored all three
+Instances exactly to UNLOADED, GPU back to 7 MiB, main gateway 200
+before and after. This proves Akho orchestration only. Upstream
+Latest orchestration rerun PASS 45/45, evidence
+`03-gpu-scheduling-evidence.json` on Alienware. Genuine upstream eviction
+PASS above, strict EVICTED state FAIL, issue #3 stays open.
+
 ## Stage 6 deployment hardening, 2026-12-30
 
 - Static checks PASS through scripts/verify-deployment.sh: loopback
@@ -241,6 +419,6 @@ empty after restart. The authenticated `/admin/health` healthcheck reads
 `LOCAL_SWARM_API_KEY` from the container environment; the rendered Compose
 healthcheck contains the variable reference, not its value.
 
-Issue #5 remains open. Live restart, scratch persistence across recreate,
-and failure reporting still require demonstration on the target deployment;
-static and isolated checks do not close those gates.
+Issue #5 gates were demonstrated on the target deployment on 2026-12-30:
+live restart, scratch persistence across recreate, and failure reporting
+PASS, and PR #11 merged.
