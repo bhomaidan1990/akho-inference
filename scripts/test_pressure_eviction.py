@@ -114,6 +114,17 @@ class PressureEvictionTest(unittest.TestCase):
         self.assertIsNone(pressure_eviction.extract_state({"model": "a", "state": "READY"}, "a"))
         self.assertIsNone(pressure_eviction.extract_state(
             {"instances": [{"slug": "a", "state": "READY"}, {"slug": "a", "state": "EVICTED"}]}, "a"))
+        valid = {"id": "a-id", "slug": "a",
+                 "runtime": {"instance_id": "a-id", "state": "READY"}}
+        self.assertIsNotNone(pressure_eviction.validate_instance_identity(valid, "a"))
+        for payload in (
+                {"slug": "a", "runtime": {"instance_id": "a-id"}},
+                {"id": "a-id", "runtime": {"instance_id": "a-id"}},
+                {"id": "a-id", "slug": "a"},
+                {"id": "a-id", "slug": "a", "runtime": {}},
+                {"id": "a-id", "slug": "a", "runtime": {"instance_id": "b-id"}}):
+            self.assertIsNone(
+                pressure_eviction.validate_instance_identity(payload, "a"), payload)
 
     def test_private_host_guard(self):
         self.assertTrue(pressure_eviction.is_private_host("127.0.0.1"))

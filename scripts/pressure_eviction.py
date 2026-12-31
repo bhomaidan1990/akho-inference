@@ -91,6 +91,25 @@ def extract_cause(payload, slug):
     return None
 
 
+def validate_instance_identity(payload, slug):
+    item = extract_instance(payload, slug)
+    if item is None or item.get("slug") != slug:
+        return None
+    instance_id = item.get("id")
+    if not isinstance(instance_id, str) or not instance_id.strip():
+        return None
+    if "instance_id" in item and item.get("instance_id") != instance_id:
+        return None
+    runtime = item.get("runtime")
+    if not isinstance(runtime, dict):
+        return None
+    if runtime.get("instance_id") != instance_id:
+        return None
+    if "slug" in runtime and runtime.get("slug") != slug:
+        return None
+    return item
+
+
 def extract_transition_marker(payload, slug):
     item = extract_instance(payload, slug)
     if item is None:
@@ -265,22 +284,23 @@ class Client:
         url = self.status_template.format(slug=urllib.parse.quote(slug, safe=""))
         result = self.request("GET", url, self.management_key)
         body = result.get("body") if result["ok"] else None
-        state = extract_state(body, slug)
-        cause = extract_cause(body, slug)
-        marker = extract_transition_marker(body, slug)
-        if state is None and isinstance(body, dict) and body.get("slug") == slug and body.get("id"):
+        state = cause = marker = None
+        identity_ok = False
+        if isinstance(body, dict) and body.get("slug") == slug:
             runtime = self.request("GET", url.rstrip("/") + "/runtime", self.management_key)
             runtime_body = runtime.get("body") if runtime["ok"] else None
-            if isinstance(runtime_body, dict) and runtime_body.get("instance_id") == body["id"]:
+            if isinstance(runtime_body, dict):
                 merged = dict(body)
-                merged.update(runtime_body)
-                merged["slug"] = slug
-                state = extract_state(merged, slug)
-                cause = extract_cause(merged, slug)
-                marker = extract_transition_marker(merged, slug)
-                result = runtime
+                merged["runtime"] = runtime_body
+                if validate_instance_identity(merged, slug) is not None:
+                    identity_ok = True
+                    state = extract_state(merged, slug)
+                    cause = extract_cause(merged, slug)
+                    marker = extract_transition_marker(merged, slug)
+                    result = runtime
         detail = {k: v for k, v in result.items() if k != "body"}
-        detail.update({"matched_slug": slug if state is not None else None, "cause": cause,
+        detail.update({"matched_slug": slug if identity_ok and state is not None else None,
+                       "identity_valid": identity_ok, "cause": cause,
                        "transition_marker": marker})
         return state, detail
 

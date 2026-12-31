@@ -128,8 +128,8 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(active["reason"], "active_agents_protected")
         self.assertEqual(active["unload"], [])
         with self.assertRaises(ValueError):
-            scheduler.apply_unload("victim")
-        scheduler.residents["victim"].active_agents = 0
+            scheduler.apply_unload("host-a", "victim")
+        scheduler.residents[("host-a", "victim")].active_agents = 0
         idle = scheduler.decide(request("p2", "pressure", 10,
                                         preferred_device_ids=("dev-a",),
                                         strict_affinity=True))
@@ -138,12 +138,12 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(idle["unload"][0]["cause"], "akho_pressure_orchestration")
         self.assertEqual(idle["unload"][0]["expected_state"], "UNLOADED")
         self.assertFalse(idle["unload"][0]["upstream_eviction_claimed"])
-        scheduler.apply_unload("victim")
+        scheduler.apply_unload("host-a", "victim")
         after = scheduler.decide(request("p3", "pressure", 10,
                                          preferred_device_ids=("dev-a",),
                                          strict_affinity=True))
         self.assertEqual(after["decision"], "admit")
-        self.assertEqual(scheduler.residents["filler"].state, "READY")
+        self.assertEqual(scheduler.residents[("host-a", "filler")].state, "READY")
 
     def test_priority_queue_fairness_and_aging(self):
         scheduler = gs.Scheduler(
@@ -251,19 +251,69 @@ class SchedulerTest(unittest.TestCase):
                 lambda r: setattr(r, "priority", 10),
                 lambda r: setattr(r, "evictable", False),
                 lambda r: setattr(r, "always_on", True)):
-            victim = scheduler.residents["victim"]
+            victim = scheduler.residents[("host-a", "victim")]
             victim.priority, victim.evictable, victim.always_on = 1, True, False
             mutate(victim)
             with self.assertRaises(ValueError):
                 scheduler.apply_unload(
-                    "victim", request_priority=10, expected_priority=1,
+                    "host-a", "victim", request_priority=10, expected_priority=1,
                     expected_evictable=True, expected_always_on=False)
             self.assertEqual(victim.state, "READY")
         victim.priority, victim.evictable, victim.always_on = 1, True, False
         scheduler.apply_unload(
-            "victim", request_priority=10, expected_priority=1,
+            "host-a", "victim", request_priority=10, expected_priority=1,
             expected_evictable=True, expected_always_on=False)
         self.assertEqual(victim.state, "UNLOADED")
+
+    def test_duplicate_slug_scoped_by_endpoint(self):
+        scheduler = gs.Scheduler(
+            [device("dev-a", used=900, endpoint="host-a"),
+             device("dev-a", used=900, endpoint="host-b")],
+            [resident("same", "dev-a", 900, 1, endpoint="host-a"),
+             resident("same", "dev-a", 900, 1, endpoint="host-b")],
+            default_budget_mib=1200)
+        decision = scheduler.decide(request(
+            "p", "pressure", 10, endpoint="host-b",
+            preferred_device_ids=("dev-a",), strict_affinity=True))
+        self.assertEqual(decision["decision"], "admit_after_unload")
+        self.assertEqual(decision["unload"][0]["endpoint_id"], "host-b")
+        scheduler.apply_unload("host-b", "same", request_priority=10,
+                               expected_priority=1, expected_evictable=True,
+                               expected_always_on=False)
+        self.assertEqual(scheduler.residents[("host-a", "same")].state, "READY")
+        self.assertEqual(scheduler.residents[("host-b", "same")].state, "UNLOADED")
+        shared = scheduler.decide(request("s", "same", 1, endpoint="host-a"))
+        self.assertEqual(shared["decision"], "admit_shared")
+        with self.assertRaises(ValueError):
+            gs.Scheduler(
+                [device("dev-a", used=1800)],
+                [resident("same", "dev-a", 900, 1),
+                 resident("same", "dev-a", 900, 1)])
+
+    def test_live_priority_and_identity_fail_closed(self):
+        valid = {"id": "victim-id", "slug": "victim", "priority": "low",
+                 "runtime": {"instance_id": "victim-id", "state": "READY"}}
+        self.assertTrue(gs._priority_matches(valid, 1))
+        for detail in (
+                {**valid, "priority": None},
+                {k: v for k, v in valid.items() if k != "priority"},
+                {**valid, "priority": "urgent"},
+                {**valid, "priority": "normal"},
+                {**valid, "priority": True},
+                {**valid, "runtime": {**valid["runtime"], "priority": "high"}}):
+            self.assertFalse(gs._priority_matches(detail, 1), detail)
+        self.assertIsNotNone(pe.validate_instance_identity(valid, "victim"))
+        for detail in (
+                {**valid, "slug": "other"},
+                {k: v for k, v in valid.items() if k != "slug"},
+                {k: v for k, v in valid.items() if k != "id"},
+                {**valid, "id": ""},
+                {**valid, "instance_id": "other-id"},
+                {k: v for k, v in valid.items() if k != "runtime"},
+                {**valid, "runtime": {"state": "READY"}},
+                {**valid, "runtime": {"instance_id": "other-id"}},
+                {**valid, "runtime": {"instance_id": "victim-id", "slug": "other"}}):
+            self.assertIsNone(pe.validate_instance_identity(detail, "victim"), detail)
 
     def test_invalid_state_and_vram_fail_closed(self):
         with self.assertRaises(ValueError):
@@ -365,7 +415,9 @@ class Handler(BaseHTTPRequestHandler):
                     "gpu_devices": [Handler.placements[slug]],
                     "gpu_mode": "manual",
                     "eviction_enabled": slug != "filler",
-                    "always_on": slug == "filler"})
+                    "always_on": slug == "filler",
+                    "priority": {"filler": "high", "victim": "low",
+                                 "pressure": "normal"}[slug]})
         else:
             self.send_json({"error": "not found"}, 404)
 

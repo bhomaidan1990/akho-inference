@@ -334,9 +334,10 @@ class Scheduler:
         self.residents = {}
         for resident in residents:
             resident.validate(self.devices)
-            if resident.slug in self.residents:
-                raise ValueError(f"duplicate resident {resident.slug}")
-            self.residents[resident.slug] = resident
+            resident_key = (resident.endpoint_id, resident.slug)
+            if resident_key in self.residents:
+                raise ValueError(f"duplicate resident {resident_key}")
+            self.residents[resident_key] = resident
         for key, device in self.devices.items():
             allocated = sum(r.vram_mib_by_device.get(device.device_id, 0)
                             for r in self.residents.values()
@@ -370,9 +371,10 @@ class Scheduler:
         rows = []
         for key in sorted(self.devices):
             device = self.devices[key]
-            residents = [r.slug for r in self.residents.values()
-                         if r.endpoint_id == device.endpoint_id
-                         and device.device_id in r.device_ids and r.state in READY]
+            resident_rows = [r for r in self.residents.values()
+                             if r.endpoint_id == device.endpoint_id
+                             and device.device_id in r.device_ids and r.state in READY]
+            residents = [r.slug for r in resident_rows]
             rows.append({
                 "endpoint_id": device.endpoint_id, "device_id": device.device_id,
                 "index": device.index, "name": device.name, "uuid": device.uuid,
@@ -381,7 +383,7 @@ class Scheduler:
                 "capacity_mib": self.capacity_mib(key),
                 "effective_free_mib": self.free_mib(key),
                 "residents": sorted(residents),
-                "active_agents": sum(self.residents[s].active_agents for s in residents),
+                "active_agents": sum(r.active_agents for r in resident_rows),
                 "queued": [r.request_id for r in self.ordered_queue(key)],
             })
         return rows
@@ -450,10 +452,8 @@ class Scheduler:
 
     def decide(self, request):
         request.validate()
-        resident = self.residents.get(request.slug)
+        resident = self.residents.get((request.endpoint_id, request.slug))
         if resident is not None and resident.state in READY:
-            if resident.endpoint_id != request.endpoint_id:
-                raise ValueError("resident Instance is on a different endpoint")
             if not self._resident_affinity_ok(request, resident):
                 queue_device = ((request.preferred_device_ids or request.allowed_device_ids
                                  or tuple(request.vram_mib_by_device) or resident.device_ids)[0])
@@ -520,7 +520,7 @@ class Scheduler:
         return self._queued(request, key, reason)
 
     def _decide_multi_device(self, request, keys):
-        victims_by_slug = {}
+        victims_by_key = {}
         for key in keys:
             free = self.free_mib(key)
             need = request.vram_mib_by_device[key[1]]
@@ -531,14 +531,14 @@ class Scheduler:
                 # A spanning victim frees its allocation on every device it
                 # occupies, including devices considered after it was first
                 # selected as a victim for another target device.
-                victims_by_slug[candidate.slug] = candidate
+                victims_by_key[(candidate.endpoint_id, candidate.slug)] = candidate
                 freed += candidate.vram_mib_by_device[key[1]]
                 if free + freed >= need:
                     break
             if free + freed < need:
                 return self._queued(request, keys[0],
                                     "insufficient_capacity_no_eligible_victim")
-        victims = [victims_by_slug[slug] for slug in sorted(victims_by_slug)]
+        victims = [victims_by_key[key] for key in sorted(victims_by_key)]
         return {
             "decision": "admit_after_unload" if victims else "admit",
             "request_id": request.request_id, "slug": request.slug,
@@ -577,6 +577,10 @@ class Scheduler:
         }
 
     def enqueue(self, request):
+        if request.request_id in self.leases or any(
+                queued.request_id == request.request_id
+                for queue in self.queues.values() for queued in queue):
+            raise ValueError(f"duplicate request {request.request_id}")
         self.seq += 1
         request.seq = self.seq
         request.enqueued_at_seq = self.seq
@@ -590,11 +594,13 @@ class Scheduler:
         return decision
 
     def admit(self, request, decision, parallel_slots=1, context_capacity_tokens=0):
+        if request.request_id in self.leases:
+            raise ValueError(f"duplicate lease {request.request_id}")
         if decision["decision"] == "queued":
             raise ValueError("queued request cannot be admitted")
         if decision["unload"]:
             raise ValueError("unload plan must be executed and re-decided before admission")
-        resident = self.residents.get(request.slug)
+        resident = self.residents.get((request.endpoint_id, request.slug))
         if resident is None or resident.state not in READY:
             device_ids = tuple(decision["device_ids"])
             if request.vram_mib_by_device:
@@ -608,7 +614,7 @@ class Scheduler:
                 parallel_slots=parallel_slots,
                 context_capacity_tokens=context_capacity_tokens)
             resident.validate(self.devices)
-            self.residents[request.slug] = resident
+            self.residents[(request.endpoint_id, request.slug)] = resident
             for device_id, mib in allocation.items():
                 device = self.devices[(request.endpoint_id, device_id)]
                 self.devices[device.key] = GpuDevice(
@@ -627,7 +633,7 @@ class Scheduler:
         request = self.leases.pop(request_id, None)
         if request is None:
             raise ValueError(f"unknown lease {request_id}")
-        resident = self.residents[request.slug]
+        resident = self.residents[(request.endpoint_id, request.slug)]
         resident.active_agents -= 1
         resident.context_used_tokens -= request.context_tokens
         if resident.active_agents < 0 or resident.context_used_tokens < 0:
@@ -636,11 +642,11 @@ class Scheduler:
         return {"released": request_id, "slug": request.slug,
                 "active_agents": resident.active_agents}
 
-    def apply_unload(self, slug, request_priority=None, expected_priority=None,
+    def apply_unload(self, endpoint_id, slug, request_priority=None, expected_priority=None,
                      expected_evictable=None, expected_always_on=None):
-        resident = self.residents.get(slug)
+        resident = self.residents.get((endpoint_id, slug))
         if resident is None:
-            raise ValueError(f"unknown resident {slug}")
+            raise ValueError(f"unknown resident {(endpoint_id, slug)}")
         if not resident.truly_idle:
             raise ValueError(f"refusing to unload {slug}: not truly idle")
         if resident.always_on or not resident.evictable:
@@ -663,7 +669,8 @@ class Scheduler:
                 source=device.source).validate()
         resident.state = "UNLOADED"
         resident.context_used_tokens = 0
-        return {"slug": slug, "state": "UNLOADED", "cause": AKHO_CAUSE}
+        return {"endpoint_id": endpoint_id, "slug": slug,
+                "state": "UNLOADED", "cause": AKHO_CAUSE}
 
     def process_queues(self):
         """Admit queued heads per device. A blocked device never blocks others."""
@@ -736,16 +743,14 @@ class OrchestrationClient(pe.Client):
         runtime_url = url.rstrip("/") + "/runtime"
         runtime = self.request("GET", runtime_url, self.management_key)
         runtime_body = runtime.get("body") if runtime["ok"] else None
-        if isinstance(runtime_body, dict):
-            if body.get("id") and runtime_body.get("instance_id") not in (None, body["id"]):
-                return None, detail
-            merged["runtime"] = runtime_body
-            for key in ("state", "gpu_devices", "gpus", "vram_used_bytes"):
-                if key in runtime_body:
-                    merged[key] = runtime_body[key]
-        if merged.get("slug") not in (None, slug):
+        if not isinstance(runtime_body, dict):
             return None, detail
-        merged["slug"] = slug
+        merged["runtime"] = runtime_body
+        if pe.validate_instance_identity(merged, slug) is None:
+            return None, detail
+        for key in ("state", "gpu_devices", "gpus", "vram_used_bytes"):
+            if key in runtime_body:
+                merged[key] = runtime_body[key]
         return merged, detail
 
 
@@ -789,13 +794,33 @@ def _allocation(detail, placement, scalar_mib):
     raise ValueError("spanning Instance needs live per-device VRAM accounting")
 
 
+PRIORITY_RANKS = {"low": 1, "normal": 10, "high": 20}
+
+
 def _priority(detail):
+    if not isinstance(detail, dict):
+        return None
     runtime = detail.get("runtime") if isinstance(detail.get("runtime"), dict) else {}
+    values = []
     for source in (detail, runtime):
         for key in ("priority", "instance_priority"):
-            if _is_int(source.get(key)):
-                return source[key]
-    return None
+            if key not in source:
+                continue
+            value = source[key]
+            if _is_int(value):
+                values.append(value)
+            elif isinstance(value, str) and value.strip().lower() in PRIORITY_RANKS:
+                values.append(PRIORITY_RANKS[value.strip().lower()])
+            else:
+                return None
+    if not values or len(set(values)) != 1:
+        return None
+    return values[0]
+
+
+def _priority_matches(detail, expected):
+    live = _priority(detail)
+    return live is not None and _is_int(expected) and live == expected
 
 
 def validate_live_config(args):
@@ -1012,7 +1037,15 @@ def run_live(args):
                         and _config_flag(details["victim"], "always_on") is False)
     check("filler_config_protected", filler_protected)
     check("victim_config_evictable_not_always_on", victim_evictable)
-    if not (filler_protected and victim_evictable):
+    expected_priorities = {"filler": args.filler_priority, "victim": args.victim_priority,
+                           "pressure": args.pressure_priority}
+    live_priorities = {role: _priority(details[role] or {}) for role in slugs}
+    event("initial_live_priorities", {"live": live_priorities,
+                                      "expected": expected_priorities})
+    priorities_ok = all(_priority_matches(details[role] or {}, expected_priorities[role])
+                        for role in slugs)
+    check("initial_live_priorities_exact", priorities_ok)
+    if not (filler_protected and victim_evictable and priorities_ok):
         return finish(1)
 
     for role in ("filler", "victim"):
@@ -1108,10 +1141,10 @@ def run_live(args):
                       for name, thread in zip(holders, threads))
         check("timed_out_streams_cancelled_cleaned", cleaned)
         return finish(1)
-    scheduler.residents[args.victim].active_agents = 2
-    scheduler.residents[args.victim].context_used_tokens = args.context_tokens * 2
-    scheduler.residents[args.filler].active_agents = 1
-    scheduler.residents[args.filler].context_used_tokens = args.context_tokens
+    scheduler.residents[(args.endpoint_id, args.victim)].active_agents = 2
+    scheduler.residents[(args.endpoint_id, args.victim)].context_used_tokens = args.context_tokens * 2
+    scheduler.residents[(args.endpoint_id, args.filler)].active_agents = 1
+    scheduler.residents[(args.endpoint_id, args.filler)].context_used_tokens = args.context_tokens
     event("concurrent_agents_active", scheduler.accounting())
     check("concurrent_agents_per_gpu_above_one",
           sum(r.active_agents for r in scheduler.residents.values()) >= 3)
@@ -1152,10 +1185,10 @@ def run_live(args):
     check("concurrent_streams_done_protected", streams_ok)
     if not streams_ok:
         return finish(1)
-    scheduler.residents[args.victim].active_agents = 0
-    scheduler.residents[args.victim].context_used_tokens = 0
-    scheduler.residents[args.filler].active_agents = 0
-    scheduler.residents[args.filler].context_used_tokens = 0
+    scheduler.residents[(args.endpoint_id, args.victim)].active_agents = 0
+    scheduler.residents[(args.endpoint_id, args.victim)].context_used_tokens = 0
+    scheduler.residents[(args.endpoint_id, args.filler)].active_agents = 0
+    scheduler.residents[(args.endpoint_id, args.filler)].context_used_tokens = 0
     victim_state, victim_detail = client.instance_state(args.victim)
     filler_state, _ = client.instance_state(args.filler)
     event("states_after_streams", {"victim": victim_state, "filler": filler_state})
@@ -1190,7 +1223,7 @@ def run_live(args):
     eligibility_ok = (
         _config_flag(before_detail or {}, "eviction_enabled") is True
         and _config_flag(before_detail or {}, "always_on") is False
-        and (live_priority is None or live_priority == planned["priority"])
+        and _priority_matches(before_detail or {}, planned["priority"])
         and planned["priority"] < args.pressure_priority
         and planned["evictable"] is True and planned["always_on"] is False)
     event("victim_eligibility_revalidated_before_unload", {
@@ -1235,7 +1268,7 @@ def run_live(args):
           classification == "akho_requested_unload" and state_after != "EVICTED")
     check("unload_cause_not_stale", not stale)
     scheduler.apply_unload(
-        args.victim, request_priority=args.pressure_priority,
+        args.endpoint_id, args.victim, request_priority=args.pressure_priority,
         expected_priority=planned["priority"],
         expected_evictable=planned["evictable"],
         expected_always_on=planned["always_on"])
@@ -1299,7 +1332,7 @@ def run_live(args):
         uuid=target.uuid, total_mib=target.total_mib,
         used_mib=target.used_mib + args.pressure_vram_mib,
         source=target.source).validate()
-    scheduler.residents[args.pressure] = ResidentInstance(
+    scheduler.residents[(args.endpoint_id, args.pressure)] = ResidentInstance(
         args.pressure, args.endpoint_id, (target_device_id,),
         {target_device_id: args.pressure_vram_mib}, args.pressure_priority,
         "READY", 0, args.parallel_slots,
@@ -1325,7 +1358,7 @@ def run_live(args):
             break
         time.sleep(args.poll_interval)
     check("pressure_unloaded_before_reload", pressure_state == "UNLOADED")
-    scheduler.apply_unload(args.pressure, request_priority=args.pressure_priority + 1,
+    scheduler.apply_unload(args.endpoint_id, args.pressure, request_priority=args.pressure_priority + 1,
                            expected_priority=args.pressure_priority,
                            expected_evictable=True, expected_always_on=False)
     reload_admitted = scheduler.decide(reload_request)
