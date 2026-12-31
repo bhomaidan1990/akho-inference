@@ -284,6 +284,81 @@ exact victim slug in strict EVICTED state, cause evidence naming resource pressu
 records priority, VRAM budget or capacity, and GPU resource snapshots.
 Anything else is FAIL. Mock and dry-run results are not live proof. Record
 the JSON evidence, exact Instance settings, and cleanup state in issue #3.
+## Per-GPU scheduling and Akho pressure orchestration
+
+Upstream resource-pressure eviction remains FAIL above and is not relied
+on. The safe improvement is Akho-side orchestration in
+`scripts/gpu_scheduling.py`, with mock coverage in
+`scripts/test_gpu_scheduling.py`. It does not close issue #3 and does not
+weaken the strict EVICTED proof in `scripts/pressure_eviction.py`.
+
+Scheduling is per GPU device within an endpoint. One machine may expose
+many GPUs: device identity, VRAM capacity, queue, placement, affinity and
+unload decisions are keyed by endpoint plus device, discovered live from
+the LlamaRack hardware API and nvidia-smi, merged by index with the
+LlamaRack device id as canonical placement identity. Count, index or
+total VRAM mismatch fails closed. No device name or count is hardcoded.
+
+Many agents may run at once on one GPU. Agents sharing one resident
+Instance are admitted against its parallel slots and context capacity
+with no extra VRAM. Agents on different resident Instances are admitted
+against per-device VRAM accounting: discovered total, reserve, optional
+per-device budget cap, discovered used VRAM and resident allocations.
+The priority queue is per device, ordered by priority with aging against
+starvation and a served-group fairness penalty, so a blocked queue on
+one GPU never blocks another GPU. Placement prefers strict affinity
+devices when set, otherwise the best-fitting device with capacity, and
+multi-device requests need capacity on every target device.
+
+An Instance is unloaded only when truly idle: READY state, zero active
+agents, lower priority than the waiting request, evictable and not
+always-on. Active agents are never unloaded; the waiting request queues
+with reason active_agents_protected. The unload is issued through the
+management stop API and recorded as actor akho_orchestrator, cause
+akho_pressure_orchestration, expected and observed state UNLOADED, with
+the upstream reported cause and transition marker recorded separately.
+That is an Akho-requested unload, not upstream eviction. Upstream
+eviction is claimed only for strict EVICTED state with a new pressure
+cause. Invalid VRAM, undiscovered devices, unknown or stale state and
+cause, and active victims all fail closed with no unload and no
+admission. Redirects are never followed with credentials, and cleanup
+restores every Instance to its exact initial state.
+
+Live proof shape: a protected filler and a low-priority victim resident
+on the same discovered device under a per-device budget that cannot also
+hold the higher-priority pressure Instance. Two agents share the victim
+Instance and one agent runs on the filler at the same time, all streams
+ending with data: [DONE]. While victim agents are active the pressure
+request queues and nothing is unloaded. After DONE the victim is idle,
+the orchestrator unloads it, VRAM drops on the target device, two
+concurrent pressure agents succeed with the pressure Instance READY on
+the target device, a victim reload queues without priority inversion
+while pressure is resident, then pressure is released, the victim
+reloads READY on the same device, and cleanup restores exact initial
+states with the main gateway untouched.
+
+Live PASS on Alienware GTX 1070 Max-Q, 2026-12-31, isolated loopback
+project on 127.0.0.1:18889, pinned LlamaRack v1.0.3, evidence
+02-gpu-scheduling-evidence.json, 40 of 40 checks PASS. Generic discovery
+merged the hardware API and nvidia-smi into one device, CUDA0 index 0,
+8192 MiB total, 7 MiB used at baseline. Protected filler plus
+low-priority victim resident used 1821 MiB against a 2400 MiB
+per-device budget, effective free 579 MiB. Two agents sharing the
+victim Instance and one agent on the filler streamed concurrently, 51
+content chunks each, all ending with data: [DONE]. The pressure request
+queued with active_agents_protected and no unload while victim agents
+were active. After DONE, the Akho-requested unload moved the victim
+READY to UNLOADED with cause akho_pressure_orchestration, upstream
+reported cause and marker absent, classification
+akho_requested_unload, upstream eviction not claimed. VRAM on CUDA0
+dropped 906 MiB, 1821 to 915 MiB, filler stayed READY. Two concurrent
+pressure agents succeeded, pressure Instance READY on CUDA0 at 1821 MiB.
+Victim reload queued without priority inversion, then after pressure
+release the victim reloaded READY on CUDA0. Cleanup restored all three
+Instances exactly to UNLOADED, GPU back to 7 MiB, main gateway 200
+before and after. This proves Akho orchestration only. Upstream
+EVICTED pressure eviction remains FAIL and issue #3 stays open.
+
 ## Stage 6 deployment hardening, 2026-12-30
 
 - Static checks PASS through scripts/verify-deployment.sh: loopback
