@@ -409,8 +409,15 @@ PASS above, strict EVICTED state FAIL, issue #3 stays open.
 ## Swarm state and restart behavior
 
 Only the daemon lock is runtime state. Compose passes
-`-lock-path /tmp/daemon.lock` and mounts `/tmp` as tmpfs, so a stale lock
-cannot survive container restart or recreate. HOME is `/data/home`, on the
+`-lock-path /tmp/daemon.lock` and mounts `/tmp` as tmpfs. The image also
+carries `patches/local-swarm-mcp-daemon-lock-flock.patch`: on Unix the
+daemon lock is a kernel-held flock and the PID recorded in the file is
+diagnostic only. A lock file left behind by a dead holder, including a
+previous container incarnation whose PID 1 the new daemon reuses after a
+same-container restart, carries no flock and is reclaimed at startup. A
+genuinely live holder keeps the flock and is still reported as a
+conflict. `scripts/test-swarm-restart-lock.sh` proves same-container
+restart after an unclean kill and recreate with a persistent lock file. HOME is `/data/home`, on the
 persistent `data/swarm` bind mount. Scratch, discovered hosts, registered
 downstream MCP servers, and the daemon log use explicit persistent paths:
 `/data/scratch.db`, `/data/hosts.db`, `/data/mcp-servers.db`, and
