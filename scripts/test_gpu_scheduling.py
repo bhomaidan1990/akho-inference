@@ -337,6 +337,9 @@ class SchedulerTest(unittest.TestCase):
                          "upstream_evicted")
         self.assertNotEqual(gs.classify_transition("UNLOADED", "resource pressure capacity"),
                             "upstream_evicted")
+        self.assertEqual(gs.classify_transition(
+            "UNLOADED", "evicted for resource pressure", new_eviction_log=True),
+            "upstream_evicted")
 
     def test_benchmark_concurrency_above_one(self):
         result = gs.benchmark_concurrency(

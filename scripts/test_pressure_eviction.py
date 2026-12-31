@@ -46,6 +46,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path in ("/api/instances/victim", "/api/instances/pressure"):
             slug = self.path.rsplit("/", 1)[1]
             self.send_json({"id": slug + "-id", "slug": slug})
+        elif self.path in ("/api/instances/victim/logs", "/api/instances/pressure/logs"):
+            slug = self.path.split("/")[3]
+            lines = []
+            if slug == "victim" and Handler.pressure_seen and Handler.active_done and not Handler.stale_cause:
+                lines = ["[manager]\t2026-12-31T00:00:00Z\tevicted for resource pressure"]
+            self.send_json({"lines": lines})
         elif self.path in ("/api/instances/victim/runtime", "/api/instances/pressure/runtime"):
             slug = self.path.split("/")[3]
             if slug == "victim" and Handler.pressure_seen and Handler.active_done and not Handler.reloaded:
@@ -111,6 +117,15 @@ class PressureEvictionTest(unittest.TestCase):
         self.assertFalse(pressure_eviction.eviction_state_ok("IDLE", "resource pressure capacity"))
         self.assertFalse(pressure_eviction.eviction_state_ok("EVICTED", "idle timeout"))
         self.assertTrue(pressure_eviction.eviction_state_ok("EVICTED", "resource pressure capacity"))
+        self.assertEqual(len(pressure_eviction.eviction_log_markers(
+            ["noise", "[manager]\t2026-12-31T00:00:00Z\tevicted for resource pressure",
+             "evicted for resource pressure now"])), 1)
+        self.assertTrue(pressure_eviction.genuine_eviction_ok(
+            "UNLOADED", "evicted for resource pressure", 0, 1))
+        self.assertFalse(pressure_eviction.genuine_eviction_ok(
+            "UNLOADED", "evicted for resource pressure", 1, 1))
+        self.assertFalse(pressure_eviction.genuine_eviction_ok(
+            "UNLOADED", None, 0, 1))
         self.assertIsNone(pressure_eviction.extract_state({"model": "a", "state": "READY"}, "a"))
         self.assertIsNone(pressure_eviction.extract_state(
             {"instances": [{"slug": "a", "state": "READY"}, {"slug": "a", "state": "EVICTED"}]}, "a"))
@@ -209,6 +224,7 @@ class PressureEvictionTest(unittest.TestCase):
             self.assertEqual(Handler.pressure_state, "UNLOADED")
             self.assertIn("after_eviction_poll", evidence["resources"])
             self.assertEqual(evidence["checks"]["victim_eviction_strict_state_and_cause"], "PASS")
+            self.assertEqual(evidence["checks"]["victim_genuine_upstream_eviction"], "PASS")
             self.assertEqual(evidence["checks"]["vram_evidence_recorded"], "PASS")
             self.assertEqual(evidence["checks"]["pressure_instance_ready_exact_slug"], "PASS")
             self.assertIn("eviction_observed_after_pressure_seconds", evidence["timing"])

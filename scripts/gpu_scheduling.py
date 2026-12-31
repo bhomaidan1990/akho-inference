@@ -291,8 +291,11 @@ def merge_discovery(nvidia_devices, hardware_devices):
     return list(devices)
 
 
-def classify_transition(observed_state, upstream_cause, requested_cause=None):
+def classify_transition(observed_state, upstream_cause, requested_cause=None,
+                        new_eviction_log=False):
     if observed_state == "EVICTED" and pe.cause_proves_pressure(upstream_cause):
+        return "upstream_evicted"
+    if observed_state == "UNLOADED" and new_eviction_log and pe.cause_proves_pressure(upstream_cause):
         return "upstream_evicted"
     if observed_state == "UNLOADED" and requested_cause == AKHO_CAUSE:
         return "akho_requested_unload"

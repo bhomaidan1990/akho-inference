@@ -214,26 +214,56 @@ ports only, no mock backend.
 
 ## Resource-pressure eviction proof
 
-Live proof FAIL on Alienware GTX 1070, driver 580.196.11, pinned
-LlamaRack v1.0.3, on 2026-12-31. The harness is
-`scripts/pressure_eviction.py`, with mock coverage in
-`scripts/test_pressure_eviction.py`.
+Genuine upstream eviction PASS, strict EVICTED state FAIL, on Alienware
+GTX 1070, driver 580.196.11, pinned official LlamaRack v1.0.3, on
+2026-12-31. The harness is `scripts/pressure_eviction.py`, with mock
+coverage in `scripts/test_pressure_eviction.py`.
 
-Strict rerun evidence `63-pressure-eviction.json`: four protected filler
-Instances plus a low-priority, eviction-enabled victim used 4549 MiB VRAM.
-Victim active streaming completed with `data: [DONE]` and was not evicted
-while active. Pressure during active and retry after active both returned
-503, need 895710080 more usable VRAM bytes, eligible eviction victims can
-free only 0. No EVICTED state or new pressure cause appeared. Cleanup
-restored victim and pressure exactly to UNLOADED.
+Upstream source finding: LlamaRack v1.0.3 and current upstream main expose
+runtime states UNLOADED, STARTING, LOADING, READY, DRAINING, STOPPING and
+FAILED. There is no EVICTED runtime state. Genuine resource-pressure
+eviction drains and stops the victim to UNLOADED and writes the exact
+manager log line `evicted for resource pressure`. The harness therefore
+records `victim_genuine_upstream_eviction` separately from the strict
+`victim_evicted_under_pressure` EVICTED-state check. Genuine PASS requires
+pressure success, pressure Instance READY, active victim protected and
+completed with `data: [DONE]`, victim UNLOADED or EVICTED, and a new exact
+manager eviction log marker that was absent before pressure. Strict
+EVICTED remains FAIL on the official image, so issue #3 stays open and
+merge stays held until Belal accepts UNLOADED plus the new exact manager
+log as the upstream proof, or directs a patched LlamaRack image.
 
-Eligibility remained zero across low, normal and high victim priority,
-always-on on and off, manual CUDA0 and auto GPU mode, distinct victim model
-artifact, management start and inference autoload, and pid host process
-visibility. Do not rely on resource-pressure eviction in this deployment.
-Safe configuration is one active Instance, shared compatible workers,
-conservative context, idle unload, and fail-closed admission when another
-Instance cannot fit. Issue #3 stays open.
+Eligibility zero root cause: upstream candidates must be READY,
+eviction_enabled, idle with zero pending plus active demand, and credited
+with reclaimable resources on the target GPU. Priority ranks candidates,
+it does not create eligibility. Always-on with eviction enabled can yield,
+always-on with eviction disabled is protected. If credited victims cannot
+cover the shortfall, upstream selects no plan and reports eligible victims
+can free only 0. Active victims are correctly protected. Admission uses
+estimated demand and the VRAM reserve, not only actual process VRAM.
+
+Live recipe that passed, isolated loopback 127.0.0.1:18889, external fleet
+worker already using 1069 MiB: start the low-priority eviction-enabled
+victim first, context 4096, manual CUDA0. Start six high-priority
+eviction-disabled protected fillers, context 512, manual CUDA0. GPU used
+7151 MiB. Pressure Instance normal priority, eviction enabled, context
+4096. While the victim stream was active, pressure returned 503, need
+1417976320 more bytes, eligible eviction victims can free only 0, victim
+stayed READY. After the active stream finished with DONE, pressure retry
+returned 200, victim moved READY to UNLOADED, new manager log
+`evicted for resource pressure` appeared, pressure Instance READY, victim
+reload returned 200 and READY. Cleanup deleted all created Instances and
+GPU returned to the external 1069 MiB baseline. Evidence on Alienware:
+`~/workspace/akho-eviction-live-20261231/eviction-live-evidence.json` and
+`pressure-eviction-harness-evidence.json`. Harness checks: genuine
+upstream eviction PASS, cause and new transition PASS, active protection
+PASS, pressure PASS, reload PASS, cleanup exact state PASS, strict EVICTED
+FAIL, overall FAIL only for the strict state gate.
+
+Earlier strict rerun `63-pressure-eviction.json` remains a genuine FAIL
+for that setup: four protected fillers plus victim used 4549 MiB, pressure
+during active and retry after active returned 503, eligible victims free
+0, no eviction. It is superseded by the recipe above, not deleted.
 
 Prepare two distinct evictable Instances in an isolated LlamaRack project:
 a lower-priority victim and a higher-priority pressure Instance. Use a VRAM
@@ -279,15 +309,14 @@ PASS requires all of: private base, status, and stop URLs so credentials
 never go to public hosts, both Instances discovered, exact slug state
 matches with no fallback, victim warm and READY, active streaming victim
 first non-empty content chunk proven before pressure, victim READY immediately before pressure, pressure Instance READY by exact slug, active request completes, pressure
-request succeeds, victim state becomes strictly UNLOADED or EVICTED with
-exact victim slug in strict EVICTED state, cause evidence naming resource pressure, capacity, VRAM or memory eviction without idle, manual stop or timeout, pressure and eviction timing, VRAM snapshots before, victim ready, active, after pressure and after eviction, victim reload timing to READY, and cleanup restores both Instances to their exact initial states, with STOPPED, IDLE, UNLOADED and EVICTED not interchangeable. UNLOADED, STOPPED and IDLE do not prove eviction. Active SSE must end with data: [DONE], premature EOF fails. Initial and post-pressure causes and transition markers are compared, so a stale last_transition_reason cannot pass. VRAM budget and both Instance estimates must be positive integers and are rejected before any network request otherwise. Redirects are never followed, so inference and management keys cannot cross origin, host or scheme downgrade. Evidence
+request succeeds, victim genuine upstream eviction with a new exact manager log marker, strict EVICTED state recorded separately, cause evidence naming resource pressure, capacity, VRAM or memory eviction without idle, manual stop or timeout, pressure and eviction timing, VRAM snapshots before, victim ready, active, after pressure and after eviction, victim reload timing to READY, and cleanup restores both Instances to their exact initial states, with STOPPED, IDLE, UNLOADED and EVICTED not interchangeable. UNLOADED alone does not prove eviction, it needs the new exact manager log marker. STOPPED and IDLE do not prove eviction. Active SSE must end with data: [DONE], premature EOF fails. Initial and post-pressure causes and transition markers are compared, so a stale last_transition_reason cannot pass. VRAM budget and both Instance estimates must be positive integers and are rejected before any network request otherwise. Redirects are never followed, so inference and management keys cannot cross origin, host or scheme downgrade. Evidence
 records priority, VRAM budget or capacity, and GPU resource snapshots.
 Anything else is FAIL. Mock and dry-run results are not live proof. Record
 the JSON evidence, exact Instance settings, and cleanup state in issue #3.
 ## Per-GPU scheduling and Akho pressure orchestration
 
-Upstream resource-pressure eviction remains FAIL above and is not relied
-on. The safe improvement is Akho-side orchestration in
+Genuine upstream eviction is proven above, strict EVICTED state is not
+exposed upstream. Akho-side orchestration remains in
 `scripts/gpu_scheduling.py`, with mock coverage in
 `scripts/test_gpu_scheduling.py`. It does not close issue #3 and does not
 weaken the strict EVICTED proof in `scripts/pressure_eviction.py`.
@@ -318,8 +347,8 @@ management stop API and recorded as actor akho_orchestrator, cause
 akho_pressure_orchestration, expected and observed state UNLOADED, with
 the upstream reported cause and transition marker recorded separately.
 That is an Akho-requested unload, not upstream eviction. Upstream
-eviction is claimed only for strict EVICTED state with a new pressure
-cause. Invalid VRAM, undiscovered devices, unknown or stale state and
+eviction is claimed only for strict EVICTED state, or UNLOADED with a
+new exact upstream manager eviction log marker, plus pressure cause. Invalid VRAM, undiscovered devices, unknown or stale state and
 cause, and active victims all fail closed with no unload and no
 admission. Priority, evictable and always-on are revalidated immediately before unload, and timed-out streaming threads are cancelled by closing their response and verified dead before cleanup. Redirects are never followed with credentials, and cleanup
 restores every Instance to its exact initial state.
@@ -357,7 +386,9 @@ Victim reload queued without priority inversion, then after pressure
 release the victim reloaded READY on CUDA0. Cleanup restored all three
 Instances exactly to UNLOADED, GPU back to 7 MiB, main gateway 200
 before and after. This proves Akho orchestration only. Upstream
-EVICTED pressure eviction remains FAIL and issue #3 stays open.
+Latest orchestration rerun PASS 45/45, evidence
+`03-gpu-scheduling-evidence.json` on Alienware. Genuine upstream eviction
+PASS above, strict EVICTED state FAIL, issue #3 stays open.
 
 ## Stage 6 deployment hardening, 2026-12-30
 

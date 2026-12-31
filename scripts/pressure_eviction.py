@@ -137,6 +137,23 @@ def cause_proves_pressure(cause):
 def eviction_state_ok(state, cause):
     return state == "EVICTED" and cause_proves_pressure(cause)
 
+
+def eviction_log_markers(lines):
+    markers = []
+    for line in lines or []:
+        if not isinstance(line, str):
+            continue
+        text = line.strip()
+        if text == "evicted for resource pressure" or text.endswith("\tevicted for resource pressure"):
+            markers.append(text[:300])
+    return markers
+
+
+def genuine_eviction_ok(state, cause, initial_log_count, post_log_count):
+    return (state in ("EVICTED", "UNLOADED") and cause_proves_pressure(cause)
+            and isinstance(initial_log_count, int) and isinstance(post_log_count, int)
+            and post_log_count > initial_log_count)
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -304,6 +321,13 @@ class Client:
                        "transition_marker": marker})
         return state, detail
 
+    def instance_logs(self, slug):
+        url = self.status_template.format(slug=urllib.parse.quote(slug, safe=""))
+        result = self.request("GET", url.rstrip("/") + "/logs", self.management_key)
+        body = result.get("body") if result["ok"] else None
+        lines = body.get("lines") if isinstance(body, dict) else None
+        return lines if isinstance(lines, list) else []
+
     def stop_instance(self, slug):
         if not self.stop_template:
             return {"ok": False, "status": None, "error": "stop URL template not configured"}
@@ -416,6 +440,7 @@ def run(args):
     initial_states = {}
     initial_causes = {}
     initial_markers = {}
+    initial_eviction_logs = {}
     cleanup_done = False
 
     def restore_state(slug, desired):
@@ -471,6 +496,7 @@ def run(args):
         initial_states[slug] = state
         initial_causes[slug] = detail.get("cause")
         initial_markers[slug] = detail.get("transition_marker")
+        initial_eviction_logs[slug] = eviction_log_markers(client.instance_logs(slug))
         event("initial_state", {"slug": slug, "state": state, "cause": detail.get("cause"),
                                 "transition_marker": detail.get("transition_marker"), "request": detail})
     if not check("initial_states_exact_slug", all(state is not None for state in initial_states.values())):
@@ -551,29 +577,47 @@ def run(args):
     evicted_state = None
     eviction_cause = None
     eviction_marker = None
+    post_eviction_logs = []
     while time.monotonic() < deadline:
         evicted_state, status_result = client.instance_state(args.victim)
         eviction_cause = status_result.get("cause")
         eviction_marker = status_result.get("transition_marker")
+        post_eviction_logs = eviction_log_markers(client.instance_logs(args.victim))
+        if not eviction_cause and len(post_eviction_logs) > len(initial_eviction_logs.get(args.victim, [])):
+            eviction_cause = "evicted for resource pressure"
+            eviction_marker = post_eviction_logs[-1]
         event("victim_state_poll", {"state": evicted_state, "cause": eviction_cause,
-                                    "transition_marker": eviction_marker, "request": status_result})
-        if evicted_state == "EVICTED":
+                                    "transition_marker": eviction_marker,
+                                    "eviction_log_count": len(post_eviction_logs),
+                                    "request": status_result})
+        if evicted_state == "EVICTED" or genuine_eviction_ok(
+                evicted_state, eviction_cause,
+                len(initial_eviction_logs.get(args.victim, [])), len(post_eviction_logs)):
             evidence["timing"]["eviction_observed_after_pressure_seconds"] = time.monotonic() - pressure_started
             evidence["timing"]["eviction_observed_after_pressure_finished_seconds"] = time.monotonic() - pressure_finished
             break
         time.sleep(args.poll_interval)
     evidence["resources"]["after_eviction_poll"] = resource_snapshot()
     check("victim_evicted_under_pressure", evicted_state == "EVICTED")
+    check("victim_genuine_upstream_eviction", genuine_eviction_ok(
+        evicted_state, eviction_cause,
+        len(initial_eviction_logs.get(args.victim, [])), len(post_eviction_logs))
+        and pressure["ok"] and pressure_state in READY)
     check("victim_eviction_cause_evidence", cause_proves_pressure(eviction_cause))
     check("victim_eviction_strict_state_and_cause", eviction_state_ok(evicted_state, eviction_cause))
     cause_is_new = bool(eviction_cause) and (
         eviction_cause != initial_causes.get(args.victim)
-        or (eviction_marker is not None and eviction_marker != initial_markers.get(args.victim)))
+        or (eviction_marker is not None and eviction_marker != initial_markers.get(args.victim))
+        or len(post_eviction_logs) > len(initial_eviction_logs.get(args.victim, [])))
     evidence["eviction_cause_evidence"] = {
         "initial_cause": initial_causes.get(args.victim),
         "initial_transition_marker": initial_markers.get(args.victim),
+        "initial_eviction_log_count": len(initial_eviction_logs.get(args.victim, [])),
         "post_pressure_cause": eviction_cause,
         "post_pressure_transition_marker": eviction_marker,
+        "post_pressure_eviction_log_count": len(post_eviction_logs),
+        "post_pressure_eviction_log_marker": post_eviction_logs[-1] if post_eviction_logs else None,
+        "upstream_state_note": "LlamaRack v1.0.3 exposes UNLOADED after genuine eviction, with manager log evicted for resource pressure. It exposes no EVICTED state.",
     }
     check("victim_eviction_cause_new_transition", cause_is_new)
     vram_points = [evidence["resources"].get(name, {}).get("vram_used_mib")
