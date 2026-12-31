@@ -214,9 +214,26 @@ ports only, no mock backend.
 
 ## Resource-pressure eviction proof
 
-Live proof is NOT RUN yet. It waits for the Alienware GPU and qualification
-stack to be free. The harness is `scripts/pressure_eviction.py`, with mock
-coverage in `scripts/test_pressure_eviction.py`.
+Live proof FAIL on Alienware GTX 1070, driver 580.196.11, pinned
+LlamaRack v1.0.3, on 2026-12-31. The harness is
+`scripts/pressure_eviction.py`, with mock coverage in
+`scripts/test_pressure_eviction.py`.
+
+Strict rerun evidence `63-pressure-eviction.json`: four protected filler
+Instances plus a low-priority, eviction-enabled victim used 4549 MiB VRAM.
+Victim active streaming completed with `data: [DONE]` and was not evicted
+while active. Pressure during active and retry after active both returned
+503, need 895710080 more usable VRAM bytes, eligible eviction victims can
+free only 0. No EVICTED state or new pressure cause appeared. Cleanup
+restored victim and pressure exactly to UNLOADED.
+
+Eligibility remained zero across low, normal and high victim priority,
+always-on on and off, manual CUDA0 and auto GPU mode, distinct victim model
+artifact, management start and inference autoload, and pid host process
+visibility. Do not rely on resource-pressure eviction in this deployment.
+Safe configuration is one active Instance, shared compatible workers,
+conservative context, idle unload, and fail-closed admission when another
+Instance cannot fit. Issue #3 stays open.
 
 Prepare two distinct evictable Instances in an isolated LlamaRack project:
 a lower-priority victim and a higher-priority pressure Instance. Use a VRAM
