@@ -211,6 +211,60 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(sorted(u["slug"] for u in decision["unload"]),
                          ["victim-a", "victim-b"])
 
+    def test_spanning_victim_counts_on_every_gpu_and_strict_affinity(self):
+        spanning = gs.ResidentInstance(
+            "spanning", "host-a", ("dev-a", "dev-b"),
+            {"dev-a": 900, "dev-b": 700}, 1, "READY", 0, 2, 4096, 0,
+            False, True, 60)
+        scheduler = gs.Scheduler(
+            [device("dev-a", used=1800, index=0), device("dev-b", used=1600, index=1)],
+            [spanning,
+             resident("keep-a", "dev-a", 900, 20, always_on=True, evictable=False),
+             resident("keep-b", "dev-b", 900, 20, always_on=True, evictable=False)],
+            default_budget_mib=2400)
+        decision = scheduler.decide(gs.AdmissionRequest(
+            "big", "big-model", "host-a", 10,
+            vram_mib_by_device={"dev-a": 900, "dev-b": 900}))
+        self.assertEqual(decision["decision"], "admit_after_unload")
+        self.assertEqual([u["slug"] for u in decision["unload"]], ["spanning"])
+        self.assertEqual(decision["unload"][0]["freed_mib_by_device"],
+                         {"dev-a": 900, "dev-b": 700})
+        wrong = scheduler.decide(request(
+            "affinity", "spanning", 10, preferred_device_ids=("dev-a",),
+            strict_affinity=True))
+        self.assertEqual(wrong["decision"], "queued")
+        self.assertEqual(wrong["reason"], "resident_device_affinity_mismatch")
+        exact = scheduler.decide(request(
+            "affinity-exact", "spanning", 10,
+            preferred_device_ids=("dev-a", "dev-b"), strict_affinity=True))
+        self.assertEqual(exact["decision"], "admit_shared")
+        allowed_wrong = scheduler.decide(request(
+            "affinity-allowed", "spanning", 10, allowed_device_ids=("dev-b",)))
+        self.assertEqual(allowed_wrong["reason"], "resident_device_affinity_mismatch")
+
+    def test_unload_revalidates_eligibility_changes(self):
+        scheduler = gs.Scheduler(
+            [device("dev-a", used=900)], [resident("victim", "dev-a", 900, 1)])
+        planned = scheduler.decide(request("p", "pressure", 10, mib=8100))
+        self.assertEqual(planned["decision"], "admit_after_unload")
+        for mutate in (
+                lambda r: setattr(r, "priority", 10),
+                lambda r: setattr(r, "evictable", False),
+                lambda r: setattr(r, "always_on", True)):
+            victim = scheduler.residents["victim"]
+            victim.priority, victim.evictable, victim.always_on = 1, True, False
+            mutate(victim)
+            with self.assertRaises(ValueError):
+                scheduler.apply_unload(
+                    "victim", request_priority=10, expected_priority=1,
+                    expected_evictable=True, expected_always_on=False)
+            self.assertEqual(victim.state, "READY")
+        victim.priority, victim.evictable, victim.always_on = 1, True, False
+        scheduler.apply_unload(
+            "victim", request_priority=10, expected_priority=1,
+            expected_evictable=True, expected_always_on=False)
+        self.assertEqual(victim.state, "UNLOADED")
+
     def test_invalid_state_and_vram_fail_closed(self):
         with self.assertRaises(ValueError):
             gs.Scheduler([device("dev-a", used=100)],
@@ -443,6 +497,44 @@ class LiveMockTest(unittest.TestCase):
         evidence, code = self.run_mock()
         self.assertEqual(code, 1)
         self.assertEqual(evidence["checks"]["cleanup_exact_initial_states"], "FAIL")
+
+    def test_stalled_stream_timeout_cancel_cleanup(self):
+        class StallHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n')
+                self.wfile.flush()
+                time.sleep(30)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), StallHandler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        holder = {}
+        result = {}
+        first = threading.Event()
+        client = pe.Client(f"http://127.0.0.1:{server.server_port}", "k", "m", "", 10)
+        thread = threading.Thread(
+            target=lambda: result.update(client.chat(
+                "victim", "stall", stream=True,
+                on_first_chunk=lambda seconds: first.set(),
+                response_holder=holder)), daemon=True)
+        try:
+            thread.start()
+            self.assertTrue(first.wait(timeout=5))
+            thread.join(timeout=0.2)
+            self.assertTrue(thread.is_alive())
+            self.assertTrue(pe.cancel_thread(thread, holder, grace_seconds=5))
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(result.get("ok"))
+            self.assertFalse(result.get("done_seen"))
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_redirects_never_followed_with_credentials(self):
         self.reset()

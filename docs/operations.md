@@ -308,7 +308,7 @@ The priority queue is per device, ordered by priority with aging against
 starvation and a served-group fairness penalty, so a blocked queue on
 one GPU never blocks another GPU. Placement prefers strict affinity
 devices when set, otherwise the best-fitting device with capacity, and
-multi-device requests need capacity on every target device.
+multi-device requests need capacity on every target device. A resident Instance spanning GPUs frees its per-device allocation on every occupied GPU when unloaded, live spanning placement requires per-device VRAM evidence, and strict affinity reuse requires the exact resident device set.
 
 An Instance is unloaded only when truly idle: READY state, zero active
 agents, lower priority than the waiting request, evictable and not
@@ -321,7 +321,7 @@ That is an Akho-requested unload, not upstream eviction. Upstream
 eviction is claimed only for strict EVICTED state with a new pressure
 cause. Invalid VRAM, undiscovered devices, unknown or stale state and
 cause, and active victims all fail closed with no unload and no
-admission. Redirects are never followed with credentials, and cleanup
+admission. Priority, evictable and always-on are revalidated immediately before unload, and timed-out streaming threads are cancelled by closing their response and verified dead before cleanup. Redirects are never followed with credentials, and cleanup
 restores every Instance to its exact initial state.
 
 Live proof shape: a protected filler and a low-priority victim resident

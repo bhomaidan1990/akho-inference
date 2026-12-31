@@ -138,6 +138,24 @@ def resource_snapshot():
     return {"gpu": None, "vram_used_mib": None, "vram_total_mib": None, "utilization_percent": None}
 
 
+def cancel_thread(thread, response_holder, grace_seconds=5):
+    response = (response_holder or {}).get("response")
+    if response is not None:
+        try:
+            raw = getattr(getattr(response, "fp", None), "raw", None)
+            sock = getattr(raw, "_sock", None)
+            if sock is not None:
+                sock.shutdown(2)
+        except Exception:
+            pass
+        try:
+            response.close()
+        except Exception:
+            pass
+    thread.join(timeout=grace_seconds)
+    return not thread.is_alive()
+
+
 class Client:
     def __init__(self, base_url, inference_key, management_key, status_template, timeout, stop_template=""):
         self.base_url = base_url.rstrip("/")
@@ -461,10 +479,8 @@ def run(args):
     thread.start()
     if not first_chunk.wait(timeout=min(args.timeout, 30)):
         event("active_first_chunk_timeout", {"victim": args.victim})
-        response = response_holder.get("response")
-        if response is not None:
-            response.close()
-        thread.join(timeout=5)
+        cleaned = cancel_thread(thread, response_holder)
+        check("active_stream_cancelled_cleaned", cleaned)
         check("active_first_chunk_before_pressure", False)
         return finish(1)
     if args.active_lead_seconds:
@@ -488,10 +504,8 @@ def run(args):
     thread.join(timeout=args.timeout)
     if thread.is_alive():
         event("active_join_timeout_abort", {"victim": args.victim})
-        response = response_holder.get("response")
-        if response is not None:
-            response.close()
-        thread.join(timeout=5)
+        cleaned = cancel_thread(thread, response_holder)
+        check("active_stream_cancelled_cleaned", cleaned)
         check("active_request_protected", False)
         check("pressure_request_succeeded", pressure["ok"])
         return finish(1)
