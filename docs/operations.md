@@ -114,11 +114,12 @@ returned reloaded in 2.343 seconds, shared second request returned shared
 in 0.214 seconds. Instance config was restored to manual CUDA0 with
 n-gpu-layers 999 and stopped after the diagnostic.
 
-NOT RUN: GPU warm inference, GPU streaming, GPU cancellation, GPU lifecycle,
-idle unload timing, resource-pressure eviction, active inference under
-pressure, and context-limit error proof. Eviction under pressure was not run
-because GPU inference is blocked by the driver and Ollama must not be
-disturbed.
+NOT RUN at that date: GPU warm inference, GPU streaming, GPU cancellation,
+GPU lifecycle, idle unload timing, resource-pressure eviction, active
+inference under pressure, and context-limit error proof. Eviction under
+pressure was not run then because GPU inference was blocked by the driver.
+Superseded by the driver rerun and the 2026-12-31 eviction proof below;
+this dated NOT RUN list is history.
 
 Stage 2 gate remains open. LlamaRack deployment, auth, model registration,
 Instance registration and CPU lifecycle are proven. GPU serving is FAIL on
@@ -152,15 +153,16 @@ eviction on, idle unload 300 seconds.
   context, prompt 1307ms.
 - Idle unload PASS: loaded at 917 MiB, still READY at 300s, UNLOADED by
   330s, VRAM back to 7 MiB used.
-- NOT RUN: resource-pressure eviction and active inference under pressure.
-  No second model was loaded to force eviction and Ollama was not disturbed,
-  so eviction under pressure remains unproven.
+- NOT RUN at that date: resource-pressure eviction and active inference
+  under pressure. No second model was loaded to force eviction then.
+  Superseded: genuine upstream eviction PASS on 2026-12-31, PR #13 merged,
+  issue #3 closed, see the eviction proof section below.
 - Cleanup PASS: qualification container and network removed, Akho gateway
   200, Ollama responding, GPU baseline 7 MiB used, driver 580.196.11.
 
 Stage 2 GPU serving and lifecycle are now proven on the target GTX 1070.
-The PR stays draft with Refs until Belal decides whether the remaining
-pressure eviction proof is required before closing, or merges in stack order.
+At that date the PR stayed draft with Refs pending pressure eviction proof;
+that proof passed on 2026-12-31, PR #13 merged, and issue #3 closed.
 
 ## local-swarm-mcp
 
@@ -238,9 +240,14 @@ records `victim_genuine_upstream_eviction` separately from the strict
 pressure success, pressure Instance READY, active victim protected and
 completed with `data: [DONE]`, victim UNLOADED or EVICTED, and a new exact
 manager eviction log marker that was absent before pressure. Strict
-EVICTED remains FAIL on the official image, so issue #3 stays open and
-merge stays held until Belal accepts UNLOADED plus the new exact manager
-log as the upstream proof, or directs a patched LlamaRack image.
+EVICTED remains FAIL as a state name on the official image, because
+there is no EVICTED runtime state in pinned v1.0.3 or upstream main.
+Belal
+accepted UNLOADED plus the new exact manager log marker plus pressure
+cause as genuine upstream eviction proof: PR #13 merged and issue #3
+closed on 2026-12-31. UNLOADED alone does not prove eviction. STOPPED and
+IDLE do not prove eviction. UNLOADED, EVICTED, STOPPED, and IDLE are not
+interchangeable.
 
 Eligibility zero root cause: upstream candidates must be READY,
 eviction_enabled, idle with zero pending plus active demand, and credited
@@ -321,14 +328,18 @@ first non-empty content chunk proven before pressure, victim READY immediately b
 request succeeds, victim genuine upstream eviction with a new exact manager log marker, strict EVICTED state recorded separately, cause evidence naming resource pressure, capacity, VRAM or memory eviction without idle, manual stop or timeout, pressure and eviction timing, VRAM snapshots before, victim ready, active, after pressure and after eviction, victim reload timing to READY, and cleanup restores both Instances to their exact initial states, with STOPPED, IDLE, UNLOADED and EVICTED not interchangeable. UNLOADED alone does not prove eviction, it needs the new exact manager log marker. STOPPED and IDLE do not prove eviction. Active SSE must end with data: [DONE], premature EOF fails. Initial and post-pressure causes and transition markers are compared, so a stale last_transition_reason cannot pass. VRAM budget and both Instance estimates must be positive integers and are rejected before any network request otherwise. Redirects are never followed, so inference and management keys cannot cross origin, host or scheme downgrade. Evidence
 records priority, VRAM budget or capacity, and GPU resource snapshots.
 Anything else is FAIL. Mock and dry-run results are not live proof. Record
-the JSON evidence, exact Instance settings, and cleanup state in issue #3.
+the JSON evidence, exact Instance settings, and cleanup state in the
+tracking issue for that run. Issue #3 is closed, PR #13 merged.
+
 ## Per-GPU scheduling and Akho pressure orchestration
 
 Genuine upstream eviction is proven above, strict EVICTED state is not
 exposed upstream. Akho-side orchestration remains in
 `scripts/gpu_scheduling.py`, with mock coverage in
-`scripts/test_gpu_scheduling.py`. It does not close issue #3 and does not
-weaken the strict EVICTED proof in `scripts/pressure_eviction.py`.
+`scripts/test_gpu_scheduling.py`. Akho-requested unload with cause
+akho_pressure_orchestration is orchestration, not upstream eviction, and
+it does not weaken the strict EVICTED state check in
+`scripts/pressure_eviction.py`. Issue #3 is closed, PR #13 merged.
 
 Scheduling is per GPU device within an endpoint. One machine may expose
 many GPUs: device identity, VRAM capacity, queue, placement, affinity and
@@ -394,10 +405,11 @@ pressure agents succeeded, pressure Instance READY on CUDA0 at 1821 MiB.
 Victim reload queued without priority inversion, then after pressure
 release the victim reloaded READY on CUDA0. Cleanup restored all three
 Instances exactly to UNLOADED, GPU back to 7 MiB, main gateway 200
-before and after. This proves Akho orchestration only. Upstream
-Latest orchestration rerun PASS 45/45, evidence
+before and after. This proves Akho orchestration only, not upstream
+eviction. Latest orchestration rerun PASS 45/45, evidence
 `03-gpu-scheduling-evidence.json` on Alienware. Genuine upstream eviction
-PASS above, strict EVICTED state FAIL, issue #3 stays open.
+PASS above, strict EVICTED state FAIL as a state name, PR #13 merged,
+issue #3 closed.
 
 ## Stage 6 deployment hardening, 2026-12-30
 

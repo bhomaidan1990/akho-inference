@@ -46,7 +46,7 @@ the JSON evidence retained on Alienware.
 | Cancellation | PASS Stage 2 and 3 live | NOT RUN in benchmark | proven separately |
 | Context 3513 tokens | PASS Stage 2 | NOT RUN in benchmark | proven separately |
 | Idle unload | PASS by 330 s Stage 2 | expires_at observed | PASS |
-| Resource-pressure eviction | NOT RUN, issue 3 open | n/a | remaining gate |
+| Resource-pressure eviction | NOT RUN at benchmark date, history only | n/a | superseded, genuine eviction PASS 2026-12-31, PR #13 merged, issue #3 closed |
 | Interactive latency during background | NOT RUN | NOT RUN | Stage 6 backend gate |
 
 ## Decision
@@ -55,7 +55,8 @@ Adjust and keep evaluating, Ollama fallback retained, cloud preserved.
 Evidence supports LlamaRack plus local-swarm-mcp for bounded delegated
 execution on the GTX: quality 24/24, warm median 0.134 s, no OOM,
 spawn_agent_task absent. It does not yet support retiring Ollama:
-cold load 22.4 s, pressure eviction NOT RUN, interactive priority proof
+cold load 22.4 s, pressure eviction NOT RUN at that date (superseded,
+genuine eviction PASS 2026-12-31), interactive priority proof
 belongs to backend Stage 6, and the Ollama comparison artifact was a
 thinking variant. Akho retains planning, dispatch, scheduling,
 persistence, cancellation and result acceptance; local-swarm-mcp stays
@@ -137,6 +138,48 @@ BENCHMARK_API_KEY=ollama python3 benchmark/run.py \
   --csv-out /tmp/ollama-benchmark.csv
 ```
 
-Resource-pressure eviction remains NOT RUN with issue 3 open. Decision
-unchanged: adjust and keep evaluating, Ollama fallback retained, cloud
-providers preserved, no migration or Ollama retirement claim.
+Reconciled current status, 2027-01-01: genuine upstream resource-pressure
+eviction PASS on 2026-12-31, PR #13 merged, issue #3 closed. The victim
+moved READY to UNLOADED with a new exact manager log marker, evicted for
+resource pressure, the pressure Instance reached READY, and victim reload
+passed. Strict EVICTED runtime state is FAIL as a state name, because
+pinned LlamaRack v1.0.3 and upstream main expose no EVICTED runtime state;
+that does not negate genuine eviction proof. UNLOADED alone does not prove
+eviction, it needs the new exact manager log marker plus pressure cause
+evidence. STOPPED and IDLE do not prove eviction. UNLOADED, EVICTED,
+STOPPED, and IDLE are not interchangeable. An Akho-requested unload with
+cause akho_pressure_orchestration is orchestration, not upstream eviction.
+Current decision: adjust and keep evaluating under the quality gate below,
+LlamaRack is the default route, Ollama is deprecated legacy explicit only,
+cloud providers preserved. Dated fallback text above is history.
+
+## Quality gate classification, 2027-01-01
+
+Classified against the model quality acceptance criteria in
+docs/benchmark-baseline.md, using the expanded strict results above.
+Different artifacts, instruct versus thinking, so this is not a pure
+runtime verdict.
+
+| Criterion | LlamaRack instruct artifact, 12/24 | Ollama thinking artifact, 18/24, legacy explicit only |
+|---|---|---|
+| Artifact identity and prompt set | PASS, recorded, 8 prompts, 3 repeats | PASS, recorded, same prompt set, different artifact |
+| Overall correctness at least 80 percent | FAIL, 12/24 is 50 percent | FAIL, 18/24 is 75 percent |
+| Per-kind at least 80 percent | formatting 3/3 PASS, text transformation 3/3 PASS, classification 0/6 FAIL, structured extraction 3/6 FAIL, summarization 3/6 FAIL | classification 6/6 PASS, structured extraction 6/6 PASS, summarization 3/6 FAIL, text transformation 0/3 FAIL |
+| Structured validity rate recorded separately | NOT RUN, exact JSON correctness 3/6 recorded | NOT RUN, exact JSON correctness 6/6 recorded |
+| Exact instruction adherence, every repeat | FAIL overall, zero classification kind | FAIL overall, zero text transformation kind |
+| Repeatability | FAIL for classification, structured, summarization kinds | FAIL for summarization and text transformation kinds |
+| Context probe correctness | FAIL, 3490 prompt tokens, wrong answer | FAIL, 3490 prompt tokens, wrong answer |
+| Streaming | PASS, first content 0.014 s, 33 content chunks | PASS, first content 2.977 s, 29 content chunks, 396 empty reasoning chunks |
+| Cancellation recovery, server stop | FAIL recovery correctness, server stop NOT RUN | FAIL, no content before cancel, recovery correctness FAIL, server stop NOT RUN |
+| Error probes | PASS, bad model 404, bad auth 401 | FAIL, bad model 404 PASS, bad auth success FAIL |
+| Latency and resource evidence | Recorded, no OOM, latency acceptance NOT RUN, no predeclared budget | Recorded, no OOM, latency acceptance NOT RUN, no predeclared budget |
+| Failure classification | PASS, per-kind failures visible | PASS, per-kind failures visible |
+
+Verdict: neither artifact is accepted for unattended bounded delegation
+under the current gate. The instruct artifact has supervised-trial evidence
+only for formatting and text transformation at the tested context and
+concurrency; classification, structured extraction, summarization,
+long-context, and cancellation recovery are rejected until requalified.
+The thinking artifact has supervised-trial evidence only for classification
+and structured extraction, and remains legacy explicit only. Overall score
+alone accepts neither artifact, and no zero per-kind result is hidden.

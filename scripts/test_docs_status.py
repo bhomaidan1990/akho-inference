@@ -1,0 +1,93 @@
+import pathlib
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DOCS = ROOT / "docs"
+
+
+def read(name):
+    return " ".join((DOCS / name).read_text().split())
+
+
+class DocsStatusTest(unittest.TestCase):
+    def test_no_stale_eviction_current_claims(self):
+        stale = [
+            "eviction remains NOT RUN",
+            "eviction remains unproven",
+            "issue 3 open",
+            "issue #3 stays open",
+            "merge stays held",
+            "pressure eviction NOT RUN,",
+            "Resource-pressure eviction | NOT RUN,",
+        ]
+        for path in sorted(DOCS.glob("*.md")):
+            text = " ".join(path.read_text().split())
+            for phrase in stale:
+                self.assertNotIn(phrase, text, f"{phrase!r} in {path.name}")
+
+    def test_eviction_reconciled_facts_present(self):
+        for name in ("benchmark-report.md", "operations.md"):
+            text = read(name)
+            for phrase in (
+                "genuine upstream",
+                "PR #13 merged",
+                "issue #3 closed",
+                "UNLOADED alone does not prove eviction",
+                "STOPPED and",
+                "IDLE do not prove eviction",
+                "akho_pressure_orchestration",
+                "not upstream eviction",
+                "no EVICTED runtime state",
+            ):
+                self.assertIn(phrase, text, f"{phrase!r} missing in {name}")
+
+    def test_quality_criteria_and_classification(self):
+        baseline = read("benchmark-baseline.md")
+        for phrase in (
+            "Model quality acceptance criteria",
+            "per-kind",
+            "80 percent",
+            "zero per-kind",
+            "Structured output",
+            "Exact instruction adherence",
+            "Repeatability",
+            "Context probe",
+            "Cancellation",
+            "Error probes",
+            "predeclared budget",
+            "Failure classification",
+            "not be presented as a pure runtime",
+            "unattended bounded delegation",
+        ):
+            self.assertIn(phrase, baseline)
+        report = read("benchmark-report.md")
+        for phrase in (
+            "Quality gate classification",
+            "12/24",
+            "18/24",
+            "neither artifact is accepted for unattended",
+            "classification 0/6 FAIL",
+            "text transformation 0/3 FAIL",
+        ):
+            self.assertIn(phrase, report)
+
+    def test_hardware_matrix_honest_not_run(self):
+        deployment = read("deployment.md")
+        for phrase in (
+            "Hardware qualification matrix",
+            "Jetson Thor",
+            "Live multi-GPU host",
+            "mock per-device scheduling tests are not live proof",
+            "unified memory recorded as",
+            "at least two GPUs discovered",
+            "PASS, single-GPU only",
+        ):
+            self.assertIn(phrase, deployment)
+
+    def test_no_em_dash_in_docs(self):
+        for path in sorted(DOCS.glob("*.md")):
+            self.assertNotIn("\u2014", path.read_text(), path.name)
+
+
+if __name__ == "__main__":
+    unittest.main()
