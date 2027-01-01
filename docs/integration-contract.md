@@ -8,17 +8,25 @@
 | LlamaRack management | http://127.0.0.1:8888 on host when enabled | LlamaRack management account | Host loopback only, never to agents |
 | LlamaRack health | GET /health on internal port 8000 | None documented | Private network and container healthcheck |
 | local-swarm-mcp | http://local-swarm-mcp:8090/mcp | Bearer token from Akho secret storage | Private Docker network only |
-| Ollama | Existing OLLAMA_URL and SSH device endpoints | Existing Akho handling | Unchanged |
+| Ollama (deprecated, legacy explicit only) | Only an explicitly configured OLLAMA_URL, provider, or SSH device endpoint | Existing Akho legacy handling | Never default, never published by this deployment |
 
 Ports are deployment defaults from upstream docs and may be changed in
 compose, but public exposure may not be added.
 
+Network and start order: the private network is named akho-inference.
+The meta stack may pre-create it empty before this deployment starts, and
+this compose file reuses the named network, so either start order works.
+Secrets stay in the local .env file and Akho secret storage; config
+carries secret references only.
+
 ## Provider configuration
 
-- Akho model entry: provider openai or the existing custom OpenAI-compatible
-  registration, apiBase http://llamarack:8000/v1 from the backend network or
-  the loopback equivalent for a host-run backend, model equal to the exact
-  Instance slug discovered from GET /v1/models, apiKey from secret storage.
+- Akho model entry: provider llamarack by default (AKHO_LLAMARACK_URL
+  selects the endpoint, default http://llamarack:8000/v1 on the backend
+  network), model equal to the exact Instance slug discovered from
+  GET /v1/models, apiKey only as the LLAMARACK_INFERENCE_API_KEY secret
+  reference from Akho secret storage or the local .env file. Ollama
+  entries exist only when explicitly configured as legacy.
 - No hardcoded or stored model name before live discovery. A disconnected
   LlamaRack publishes no placeholder models.
 - Capability metadata comes from live discovery and Instance config: context

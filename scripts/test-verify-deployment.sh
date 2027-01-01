@@ -39,3 +39,15 @@ if COMPOSE_FILE="$tmp/compose.yml" ./scripts/verify-deployment.sh >/dev/null 2>&
   echo "FAIL published swarm port accepted"; exit 1
 fi
 echo "PASS published swarm port rejected"
+cp docker-compose.yml "$tmp/compose.yml"
+python3 - "$tmp/compose.yml" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace("networks:\n  akho-inference:", "  ollama:\n    image: ollama/ollama\n    ports:\n      - \"127.0.0.1:11434:11434\"\nnetworks:\n  akho-inference:", 1)
+open(p, "w").write(s)
+PY
+if COMPOSE_FILE="$tmp/compose.yml" ./scripts/verify-deployment.sh >/dev/null 2>&1; then
+  echo "FAIL legacy Ollama service accepted"; exit 1
+fi
+echo "PASS legacy Ollama service rejected"

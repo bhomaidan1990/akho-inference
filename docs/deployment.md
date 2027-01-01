@@ -2,8 +2,14 @@
 
 ## Conventions
 
+- Current policy, 2027-01-01: LlamaRack (llama.cpp) is the default local
+  inference route. Ollama is deprecated legacy explicit only, is not a
+  service in this compose file, and no Ollama port is published. Dated
+  results below that mention an Ollama fallback are history.
 - One private Docker network, akho-inference, for LlamaRack, local-swarm-mcp
   and the Akho backend when it joins. No public inference or MCP ports.
+  The meta stack may pre-create the named network empty; this compose
+  file reuses it, so start order either way works.
 - LlamaRack management binds host loopback only, 127.0.0.1:8888 by default.
   Inference http://llamarack:8000/v1 and MCP http://local-swarm-mcp:8090/mcp
   are reachable only inside the private network.
@@ -14,7 +20,8 @@
   no dashboard, no command registration, no downstream MCP servers.
 - Images pinned by digest or commit. LlamaRack official image unchanged.
   local-swarm-mcp built from a pinned upstream commit in Stage 3.
-- Secrets live in local .env or secret files with owner-only permissions.
+- Secrets live in the local .env file or secret files with owner-only
+  permissions, and in Akho secret storage as secret references.
   .env.example contains placeholders only. Inference, MCP and management
   credentials are separate. Agents never receive management credentials.
 - Initial resource profile: one active Instance, shared compatible Instance,
