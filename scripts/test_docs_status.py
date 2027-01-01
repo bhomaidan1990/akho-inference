@@ -84,6 +84,34 @@ class DocsStatusTest(unittest.TestCase):
         ):
             self.assertIn(phrase, deployment)
 
+    def test_instance_identity_contract(self):
+        contract = read("integration-contract.md")
+        operations = read("operations.md")
+        for phrase in (
+            "Placeholder aliases are not model identity",
+            "architecture and parameter size",
+            "quantization, configured context, parallel slots",
+            "Duplicate Instances of one model",
+            "never renumbered",
+            "endpoint plus the LlamaRack Instance UUID",
+            "slug is the exact public model ID",
+            "scripts/model_identity.py plan",
+        ):
+            self.assertIn(phrase, contract, phrase)
+        for phrase in (
+            "Instance identity migration",
+            "only while every Instance to rename is UNLOADED",
+            "inference API keys are preserved",
+            "Any failure rolls already renamed Instances back",
+            "does not load a model",
+            "Do not hand-edit the manager database",
+        ):
+            self.assertIn(phrase, operations, phrase)
+        for path in sorted(DOCS.glob("*.md")):
+            text = path.read_text()
+            self.assertNotIn("fleet-a", text, path.name)
+            self.assertNotIn("fleet-b", text, path.name)
+
     def test_no_em_dash_in_docs(self):
         for path in sorted(DOCS.glob("*.md")):
             self.assertNotIn("\u2014", path.read_text(), path.name)

@@ -31,10 +31,14 @@ Never give management credentials to an agent.
 3. Create exactly one initial Instance. Conservative profile for 8 GB VRAM:
    one active Instance, shared by compatible workers, context as small as the
    workload allows, on-demand autoload, idle unload enabled, evictable under
-   resource pressure, active requests protected.
-4. Record slug, artifact, quantization, context and GPU allocation in the
-   Stage 2 issue. Put the slug in local .env as LLAMARACK_INSTANCE_SLUG and
-   the inference key as LLAMARACK_INFERENCE_API_KEY. Neither is committed.
+   resource pressure, active requests protected. Name it from live model
+   metadata with scripts/model_identity.py, never a placeholder alias such
+   as fleet plus a letter. See Instance identity migration below.
+4. Record slug, display name, Instance UUID, artifact, architecture,
+   quantization, parameter size, configured and trained context, parallel,
+   and device allocation in the Stage 2 issue. Put the slug in local .env
+   as LLAMARACK_INSTANCE_SLUG and the inference key as
+   LLAMARACK_INFERENCE_API_KEY. Neither is committed.
 5. Run ./scripts/smoke-test.sh. Then qualify streaming, cancellation, cold
    load, warm inference, unload, reload, eviction and shared Instance use,
    recording PASS, FAIL or NOT RUN for each in the issue.
@@ -53,6 +57,57 @@ Never give management credentials to an agent.
   and lifecycle: NOT RUN, no slug or artifact is claimed.
 - Issue stays open until one real Instance passes the smoke test and
   lifecycle qualification on the target hardware.
+
+## Instance identity migration
+
+Renaming an Instance changes only its slug and display name. Model,
+context, parallel, device placement, priority, eviction, idle unload,
+autoload, and inference API keys are preserved and verified. The Instance
+UUID is unchanged, so backend and frontend history keyed by endpoint plus
+UUID survives the rename. Auth is not rotated or recreated: the existing
+inference key must still list the new slugs from GET /v1/models.
+
+Plan first, read-only, with management credentials by file or by the named
+environment variables LLAMARACK_MANAGEMENT_USERNAME and
+LLAMARACK_MANAGEMENT_PASSWORD. Secret values are never printed or recorded.
+
+```sh
+set -a; . ./.env; set +a
+python3 scripts/model_identity.py plan \
+  --credentials-file data/.management-credentials
+```
+
+Apply only while every Instance to rename is UNLOADED, STOPPED, or IDLE.
+The script refuses a loaded Instance, writes a migration record with the
+old and new slug, display name, UUID, model metadata, options, and the old
+local .env slug, updates LLAMARACK_INSTANCE_SLUG in the named env file when
+it pointed at a renamed slug, and verifies slug, model, options, and
+authenticated GET /v1/models after the rename. Any failure rolls already
+renamed Instances back to their old slug and name. No chat request is sent,
+so applying a rename does not load a model.
+
+```sh
+python3 scripts/model_identity.py apply --confirm-rename \
+  --credentials-file data/.management-credentials \
+  --env-file .env --record data/model-identity-migration.json
+./scripts/verify-deployment.sh
+```
+
+Rollback uses the same record, under the same unloaded-only rule, and
+restores the old slug, display name, and local .env slug. Keep the record
+with the deployment evidence until backend and frontend have adopted the
+new slug, then archive it with the old to new mapping intact.
+
+```sh
+python3 scripts/model_identity.py rollback \
+  --credentials-file data/.management-credentials \
+  --record data/model-identity-migration.json
+```
+
+After a live rename, restart or reconfigure consumers that cache the old
+slug, in this deployment local-swarm-mcp through its LLAMARACK_INSTANCE_SLUG
+backend model, and in Akho through live discovery. Do not hand-edit the
+manager database to rename an Instance.
 
 ## Stop and backup
 

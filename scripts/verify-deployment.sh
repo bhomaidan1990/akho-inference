@@ -28,9 +28,15 @@ else
   echo "PASS no secret values in example config"
 fi
 
-# Required values only need placeholders for rendering. Existing environment
+if [ -n "${LLAMARACK_INSTANCE_SLUG:-}" ] && printf '%s' "$LLAMARACK_INSTANCE_SLUG" | grep -qiE '^(fleet|worker|instance|model|placeholder|verify|test|default|local)[-_]?([a-z]|[0-9]+)?$'; then
+  echo "FAIL LLAMARACK_INSTANCE_SLUG is a placeholder alias, derive it from live model metadata with scripts/model_identity.py"
+  fail=1
+else
+  echo "PASS LLAMARACK_INSTANCE_SLUG is not a placeholder alias"
+fi
+# Required values only need a rendering value. Existing environment
 # values, including bind overrides, are preserved and therefore validated.
-LLAMARACK_INSTANCE_SLUG="${LLAMARACK_INSTANCE_SLUG:-verify-deployment}"
+LLAMARACK_INSTANCE_SLUG="${LLAMARACK_INSTANCE_SLUG:-example-model-ctx4096-p1-cuda0-r1}"
 LLAMARACK_INFERENCE_API_KEY="${LLAMARACK_INFERENCE_API_KEY:-verify-deployment}"
 LOCAL_SWARM_API_KEY="${LOCAL_SWARM_API_KEY:-verify-deployment}"
 export LLAMARACK_INSTANCE_SLUG LLAMARACK_INFERENCE_API_KEY LOCAL_SWARM_API_KEY

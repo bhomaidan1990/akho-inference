@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-export LLAMARACK_INSTANCE_SLUG=verify-test
+export LLAMARACK_INSTANCE_SLUG=example-model-ctx4096-p1-cuda0-r1
+if LLAMARACK_INSTANCE_SLUG=fleet-a ./scripts/verify-deployment.sh >/dev/null 2>&1; then
+  echo "FAIL placeholder Instance slug accepted"; exit 1
+fi
+echo "PASS placeholder Instance slug rejected"
 export LLAMARACK_INFERENCE_API_KEY=verify-test
 export LOCAL_SWARM_API_KEY=verify-test
 LLAMARACK_MANAGEMENT_BIND=127.0.0.1 ./scripts/verify-deployment.sh >/dev/null
