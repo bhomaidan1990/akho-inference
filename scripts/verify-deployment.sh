@@ -60,6 +60,18 @@ for name, service in services.items():
         errors.append(f"{name} does not drop ALL capabilities")
     if "no-new-privileges:true" not in (service.get("security_opt") or []):
         errors.append(f"{name} does not set no-new-privileges")
+if "ollama" in services:
+    errors.append("ollama service present, Ollama is deprecated legacy explicit only")
+for name, service in services.items():
+    for port in service.get("ports") or []:
+        published = port.get("published") if isinstance(port, dict) else None
+        target = port.get("target") if isinstance(port, dict) else port
+        if str(published) == "11434" or str(target) == "11434":
+            errors.append(f"{name} publishes legacy Ollama port 11434")
+with open(sys.argv[1], encoding="utf-8") as f:
+    networks = json.load(f).get("networks", {})
+if (networks.get("akho-inference") or {}).get("name") != "akho-inference":
+    errors.append("akho-inference network must keep its fixed name for pre-created reuse")
 swarm = services.get("local-swarm-mcp", {})
 if swarm.get("ports"):
     errors.append("local-swarm-mcp must not publish a host port")
@@ -81,6 +93,7 @@ if errors:
     for error in errors:
         print("FAIL", error)
     raise SystemExit(1)
+print("PASS effective Compose has no Ollama service or legacy port, network name fixed")
 print("PASS effective Compose ports are loopback-only and swarm publishes none")
 print("PASS effective Compose hardening, healthcheck, and state paths")
 PY

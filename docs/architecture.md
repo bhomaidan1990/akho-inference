@@ -4,6 +4,19 @@ Stage 0 report, 2026-12-30. No application implementation in this stage.
 Sources were read live on ai-pc. Upstream code was read as text only in this
 audit; running or building upstream code is a later stage gate.
 
+## Current policy, 2027-01-01
+
+LlamaRack (llama.cpp) is the default local inference route. Ollama is
+deprecated and legacy explicit only: no Ollama service or port exists in
+this deployment, Akho onboarding and default selection prefer
+LlamaRack/llama.cpp, and Ollama is reached only through an explicitly
+configured provider or endpoint. Statements below dated 2026-12-30 that
+describe Ollama handling as unchanged, or an Ollama fallback as retained,
+are the Stage 0 audit record and are superseded by this policy. The
+private network is named akho-inference and may be pre-created empty by
+the meta stack; start order either way is supported. Secrets stay in the
+local .env file and Akho secret storage, never in committed config.
+
 ## Selected versions
 
 | Component | Selected pin | Source |
@@ -55,9 +68,12 @@ Extend, do not duplicate:
   OpenAI-compatible /v1 service, so Stage 4 should reuse the OpenAI provider
   path and custom provider registration first, adding only LlamaRack naming,
   capability metadata, health and tests that are actually missing.
-- Ollama assumptions: provider ollama, AUTODETECT through /api/tags, SSH
-  device origin handling, context from live Ollama metadata. None of this may
-  be replaced by LlamaRack. OLLAMA_URL stays Ollama only.
+- Ollama assumptions at audit time: provider ollama, AUTODETECT through
+  /api/tags, SSH device origin handling, context from live Ollama
+  metadata. Superseded 2027-01-01: LlamaRack is the default route,
+  Ollama is deprecated legacy explicit only, OLLAMA_URL stays Ollama
+  only and is never a default, and SSH device connect is
+  provider-generic with Ollama only when explicitly selected.
 - MCP: context/mcp/MCPConnection.ts uses StreamableHTTPClientTransport from
   @modelcontextprotocol/sdk, with streamable-http, sse, stdio and websocket
   handling, auth headers, session recovery in context/mcp/mcpSessionRecovery.ts

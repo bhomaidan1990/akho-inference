@@ -1,5 +1,11 @@
 # Benchmark report and migration decision
 
+Current policy, 2027-01-01: LlamaRack (llama.cpp) is the default local
+inference route and Ollama is deprecated legacy explicit only. The
+measurements and the dated decision text below are retained as benchmark
+history; "Ollama fallback retained" in those dated sections is no longer
+current policy and must not be read as a fallback commitment.
+
 ## Status, 2026-12-30 review fix
 
 Live benchmark PASS on Alienware GTX 1070 Max-Q, driver 580.196.11.

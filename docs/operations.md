@@ -1,5 +1,14 @@
 # Operations
 
+Current policy, 2027-01-01: LlamaRack (llama.cpp) is the default local
+inference route. Ollama is deprecated legacy explicit only and is not
+started, published, or selected by default. Dated stage results below
+that mention an Ollama fallback or an undisturbed Ollama process are
+history from those runs, not current policy. The private network named
+akho-inference may be pre-created empty by the meta stack; start order
+either way works. Secrets stay in the local .env file and Akho secret
+storage.
+
 ## Start LlamaRack
 
 ```sh

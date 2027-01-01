@@ -1,7 +1,11 @@
-# Baseline Ollama benchmark specification
+# Baseline Ollama benchmark specification (historical)
 
-Stage 7 compares LlamaRack plus local-swarm-mcp against this Ollama baseline.
-No result is claimed in Stage 0.
+Current policy, 2027-01-01: LlamaRack (llama.cpp) is the default local
+inference route and Ollama is deprecated legacy explicit only. This
+specification is retained as the Stage 7 benchmark history.
+
+Stage 7 compared LlamaRack plus local-swarm-mcp against this Ollama
+baseline. No result is claimed in Stage 0.
 
 ## Comparable environment
 
@@ -35,8 +39,10 @@ harness with hashes, never with secrets or private workspace content.
 
 ## Decision rule
 
-Retain only if the agreed workload runs without GPU out of memory,
-interactive latency stays acceptable with one concurrent delegated request,
-and delegated task quality is not worse than the Ollama baseline on the fixed
-prompt set. Otherwise adjust limits or reject, keep Ollama as fallback, and
-preserve cloud providers either way.
+Historical Stage 7 rule: retain only if the agreed workload runs without
+GPU out of memory, interactive latency stays acceptable with one
+concurrent delegated request, and delegated task quality is not worse
+than the Ollama baseline on the fixed prompt set. Superseded as current
+policy on 2027-01-01: LlamaRack is the default route, Ollama is legacy
+explicit only with no fallback commitment, and cloud providers are
+preserved either way.
