@@ -69,6 +69,9 @@ for name, service in services.items():
 if "ollama" in services:
     errors.append("ollama service present, Ollama is deprecated legacy explicit only")
 for name, service in services.items():
+    if "ollama" in json.dumps(service).lower():
+        errors.append(f"{name} references Ollama, Ollama is deprecated legacy explicit only and must not be deployed or forwarded here")
+for name, service in services.items():
     for port in service.get("ports") or []:
         published = port.get("published") if isinstance(port, dict) else None
         target = port.get("target") if isinstance(port, dict) else port

@@ -340,7 +340,8 @@ Prepare two distinct evictable Instances in an isolated LlamaRack project:
 a lower-priority victim and a higher-priority pressure Instance. Use a VRAM
 budget or Instance limit that cannot keep both resident, always-on disabled,
 idle unload longer than the test, autoload enabled, and active-request
-protection enabled. Do not disturb Ollama or the main Akho stack. Management
+protection enabled. Do not disturb other inference processes or the
+main Akho stack. Management
 stays on loopback, and inference and management credentials stay separate in
 local environment variables, never in evidence or git.
 
