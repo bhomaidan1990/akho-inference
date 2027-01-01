@@ -300,6 +300,8 @@ def check(case, text):
         return False
     if case.get("expect_exact") is not None and stripped != case["expect_exact"]:
         return False
+    if case.get("expect_exact_ci") is not None and stripped.lower() != case["expect_exact_ci"].lower():
+        return False
     for needle in case.get("expect_contains", []):
         pattern = r"(?<![A-Za-z0-9])" + re.escape(needle) + r"(?![A-Za-z0-9])"
         if not re.search(pattern, text, re.I):

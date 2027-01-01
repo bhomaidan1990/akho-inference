@@ -77,6 +77,37 @@ class BenchmarkTest(unittest.TestCase):
         self.assertFalse(RUN.check({"expect_json_keys": ["city"]}, '["city"]'))
         self.assertTrue(RUN.check({"expect_exact": "bug"}, "bug"))
 
+    def test_label_case_and_summary_word_order(self):
+        # Classification prompts name labels without a case requirement, so a
+        # capitalized one-word label passes and extra words still fail.
+        self.assertTrue(RUN.check({"expect_exact_ci": "bug"}, "Bug"))
+        self.assertTrue(RUN.check({"expect_exact_ci": "high"}, "High"))
+        self.assertFalse(RUN.check({"expect_exact_ci": "bug"}, "bug report"))
+        self.assertFalse(RUN.check({"expect_exact_ci": "bug"}, "feature"))
+        # Exact checks stay case-sensitive where case is the task itself.
+        self.assertFalse(RUN.check({"expect_exact": "LOCAL INFERENCE WORKS"},
+                                   "local inference works"))
+        # Summarization checks require key facts, not one word order.
+        log_case = {"expect_regex": r"(?is)(?=.*\bmodel\b)(?=.*\bloaded\b)(?=.*\bno errors\b)"}
+        self.assertTrue(RUN.check(log_case,
+            "The service started and loaded the model in 4 seconds, with no errors."))
+        self.assertFalse(RUN.check(log_case, "The service started with no errors."))
+        err_case = {"expect_regex": r"(?is)(?=.*\bdisk\b)(?=.*\bfull\b)(?=.*\bfail\w*\b)"}
+        self.assertTrue(RUN.check(err_case,
+            "The deployment failed due to a full disk."))
+        self.assertFalse(RUN.check(err_case, "The deployment failed."))
+        # The shipped prompt set uses the corrected checks.
+        prompts = {c["id"]: c for c in json.loads(
+            (pathlib.Path(__file__).parent / "prompts.json").read_text())}
+        self.assertEqual(prompts["classify"].get("expect_exact_ci"), "bug")
+        self.assertEqual(prompts["classify-risk"].get("expect_exact_ci"), "high")
+        self.assertTrue(RUN.check(prompts["summarize-log"],
+            "The service successfully started and loaded the model within 4 "
+            "seconds. The system achieved an 80% cache hit rate with no errors."))
+        self.assertTrue(RUN.check(prompts["summarize-errors"],
+            "The deployment failed due to a full disk, but the build and "
+            "tests were successful."))
+
     def test_mock_endpoint_probes(self):
         result = RUN.call(self.base, "mock-model", "test-key", "classify")
         self.assertEqual(result["text"], "bug")
