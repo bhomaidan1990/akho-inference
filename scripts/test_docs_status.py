@@ -56,6 +56,9 @@ class DocsStatusTest(unittest.TestCase):
             "Error probes",
             "predeclared budget",
             "Failure classification",
+            "failure_class",
+            "--mode exploratory",
+            "qualification_evidence false",
             "not be presented as a pure runtime",
             "unattended bounded delegation",
         ):
@@ -102,7 +105,11 @@ class DocsStatusTest(unittest.TestCase):
             "Instance identity migration",
             "only while every Instance to rename is UNLOADED",
             "inference API keys are preserved",
-            "Any failure rolls already renamed Instances back",
+            "Any failure, including an .env update failure, rolls",
+            "exactly UNLOADED",
+            "persisted atomically before any Instance is renamed",
+            "status rollback_failed",
+            "inference API key is required before",
             "does not load a model",
             "Do not hand-edit the manager database",
         ):

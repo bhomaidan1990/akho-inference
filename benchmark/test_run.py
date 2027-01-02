@@ -1,4 +1,5 @@
-import argparse, hashlib, importlib.util, json, pathlib, tempfile, threading, time, unittest, urllib.error
+import argparse, csv, hashlib, importlib.util, json, os, pathlib, sys, tempfile, threading, time, unittest, urllib.error
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPEC = importlib.util.spec_from_file_location("benchmark_run", pathlib.Path(__file__).with_name("run.py"))
@@ -61,7 +62,8 @@ class BenchmarkTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 RUN.validate_base_url(url)
         base = dict(base_url=self.base, repeats=1, concurrency=1, max_tokens=32,
-                    temperature=0, timeout=10, context_tokens=0)
+                    temperature=0, timeout=10, context_tokens=0,
+                    mode="qualification", artifact_sha256="a" * 64)
         RUN.validate_args(argparse.Namespace(**base))
         for field, value in (("repeats", 0), ("concurrency", 33), ("max_tokens", 0),
                              ("temperature", 3), ("timeout", 0), ("context_tokens", 10)):
@@ -114,6 +116,8 @@ class BenchmarkTest(unittest.TestCase):
                          hashlib.sha256(prompts.read_bytes()).hexdigest())
         self.assertEqual(RUN.validate_artifact_sha256("a" * 64), "a" * 64)
         self.assertIsNone(RUN.validate_artifact_sha256(None))
+        with self.assertRaises(ValueError):
+            RUN.validate_artifact_sha256(None, required=True)
         for bad in ("xyz", "A" * 64, "a" * 63):
             with self.assertRaises(ValueError):
                 RUN.validate_artifact_sha256(bad)
@@ -171,6 +175,97 @@ class BenchmarkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "rows.csv"; RUN.write_csv(path, rows)
             self.assertIn("decode_tokens_per_second_wall", path.read_text())
+
+    def test_qualification_requires_artifact_before_requests(self):
+        base = dict(base_url=self.base, repeats=1, concurrency=1, max_tokens=32,
+                    temperature=0, timeout=10, context_tokens=0)
+        for mode, artifact in (("qualification", None),
+                               ("qualification", "xyz"),
+                               ("qualification", "A" * 64)):
+            with self.assertRaises(ValueError):
+                RUN.validate_args(argparse.Namespace(
+                    mode=mode, artifact_sha256=artifact, **base))
+        RUN.validate_args(argparse.Namespace(
+            mode="qualification", artifact_sha256="a" * 64, **base))
+        RUN.validate_args(argparse.Namespace(
+            mode="exploratory", artifact_sha256=None, **base))
+        with tempfile.TemporaryDirectory() as folder:
+            prompts = pathlib.Path(folder) / "prompts.json"
+            prompts.write_text(json.dumps([{"id": "classify", "kind": "classification",
+                                            "prompt": "classify", "expect_exact": "bug"}]))
+            out = pathlib.Path(folder) / "report.json"
+            argv = ["run.py", "--base-url", self.base, "--model", "mock-model",
+                    "--label", "gate", "--repeats", "1", "--out", str(out),
+                    "--prompts", str(prompts), "--skip-probes",
+                    "--context-tokens", "0"]
+            Handler.hits.clear()
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(
+                    os.environ, {"BENCHMARK_API_KEY": "test-key"}):
+                with self.assertRaises(ValueError):
+                    RUN.main()
+            self.assertEqual(Handler.hits, [])
+            self.assertFalse(out.exists())
+            with mock.patch.object(sys, "argv", argv + ["--mode", "exploratory"]), \
+                    mock.patch.dict(os.environ, {"BENCHMARK_API_KEY": "test-key"}):
+                RUN.main()
+            report = json.loads(out.read_text())
+            self.assertEqual(report["mode"], "exploratory")
+            self.assertFalse(report["qualification_evidence"])
+            self.assertIsNone(report["config"]["artifact_sha256"])
+            self.assertIsNone(report["rows"][0]["failure_class"])
+            with mock.patch.object(sys, "argv", argv + ["--artifact-sha256", "b" * 64]), \
+                    mock.patch.dict(os.environ, {"BENCHMARK_API_KEY": "test-key"}):
+                RUN.main()
+            report = json.loads(out.read_text())
+            self.assertEqual(report["mode"], "qualification")
+            self.assertTrue(report["qualification_evidence"])
+            self.assertEqual(report["config"]["artifact_sha256"], "b" * 64)
+
+    def test_failure_classification(self):
+        self.assertEqual(RUN.classify_failure({"kind": "classification"}),
+                         "correctness")
+        self.assertEqual(RUN.classify_failure(
+            {"kind": "structured-extraction", "expect_json_keys": ["a"]}),
+            "format")
+        self.assertEqual(RUN.classify_failure({"kind": "formatting"}),
+                         "format")
+        self.assertEqual(RUN.classify_failure({"kind": "long-context"}),
+                         "context")
+        self.assertEqual(RUN.classify_failure(
+            error=ValueError("context length exceeded")), "context")
+        self.assertEqual(RUN.classify_failure(
+            error=Exception("request cancelled by client")), "cancellation")
+        self.assertEqual(RUN.classify_failure(error=TimeoutError("slow")),
+                         "timeout")
+        self.assertEqual(RUN.classify_failure(
+            error=Exception("CUDA out of memory")), "resource")
+        self.assertEqual(RUN.classify_failure(
+            error=ConnectionError("refused")), "harness")
+        for name in RUN.FAILURE_CLASSES:
+            self.assertIn(name, ("correctness", "format", "context",
+                                 "cancellation", "timeout", "resource",
+                                 "harness"))
+        rows = [
+            {"case": "a", "kind": "classification", "phase": "warm",
+             "repeat": 0, "ok": False, "failure_class": "correctness",
+             "seconds": 1.0, "error": "wrong label"},
+            {"case": "b", "kind": "structured-extraction", "phase": "warm",
+             "repeat": 0, "ok": False, "failure_class": "format",
+             "seconds": 1.0, "error": "bad json"},
+            {"case": "c", "kind": "classification", "phase": "warm",
+             "repeat": 0, "ok": True, "failure_class": None,
+             "seconds": 1.0, "usage": {}, "output_chars": 3},
+        ]
+        summary = RUN.summarize(rows)
+        self.assertEqual(summary["overall"]["failure_classes"],
+                         {"correctness": 1, "format": 1})
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "rows.csv"
+            RUN.write_csv(path, rows)
+            with path.open(newline="") as handle:
+                parsed = list(csv.DictReader(handle))
+            self.assertEqual([r["failure_class"] for r in parsed],
+                             ["correctness", "format", ""])
 
 if __name__ == "__main__":
     unittest.main()

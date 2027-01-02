@@ -77,14 +77,24 @@ python3 scripts/model_identity.py plan \
   --credentials-file data/.management-credentials
 ```
 
-Apply only while every Instance to rename is UNLOADED, STOPPED, or IDLE.
-The script refuses a loaded Instance, writes a migration record with the
-old and new slug, display name, UUID, model metadata, options, and the old
-local .env slug, updates LLAMARACK_INSTANCE_SLUG in the named env file when
-it pointed at a renamed slug, and verifies slug, model, options, and
-authenticated GET /v1/models after the rename. Any failure rolls already
-renamed Instances back to their old slug and name. No chat request is sent,
-so applying a rename does not load a model.
+Apply only while every Instance to rename is UNLOADED, exactly UNLOADED:
+STOPPED, IDLE, READY, and unknown states are rejected before any mutation,
+for apply and for rollback alike. The inference API key is required before
+migration starts, and authenticated GET /v1/models verification always
+runs after the rename and must list exactly the new slugs; a missing key,
+a rejected key, or wrong model IDs fail the migration. The migration
+record, with original state, intended slug and display name, UUID, model
+metadata, options, the old local .env slug, phase, and recovery
+instructions, is persisted atomically before any Instance is renamed and
+updated as each phase completes. The script then renames, verifies slug,
+model, options, and the public model list, updates
+LLAMARACK_INSTANCE_SLUG in the named env file when it pointed at a renamed
+slug, and verifies again. Any failure, including an .env update failure,
+rolls the server-side renames back to the old slug and name and restores
+the .env slug. If rollback itself fails, the record is preserved with
+status rollback_failed, the exact errors, and manual recovery steps; it
+is never deleted. No chat request is sent, so applying a rename does not
+load a model.
 
 ```sh
 python3 scripts/model_identity.py apply --confirm-rename \
@@ -93,10 +103,14 @@ python3 scripts/model_identity.py apply --confirm-rename \
 ./scripts/verify-deployment.sh
 ```
 
-Rollback uses the same record, under the same unloaded-only rule, and
-restores the old slug, display name, and local .env slug. Keep the record
-with the deployment evidence until backend and frontend have adopted the
-new slug, then archive it with the old to new mapping intact.
+Rollback uses the same record, under the same exactly UNLOADED rule and
+the same required authenticated GET /v1/models verification, and restores
+the old slug, display name, and local .env slug. Its status is written
+back into the record, rolled_back on success and rollback_failed with the
+error preserved on failure, so a failed rollback can be retried from the
+same record after unloading. Keep the record with the deployment evidence
+until backend and frontend have adopted the new slug, then archive it
+with the old to new mapping intact.
 
 ```sh
 python3 scripts/model_identity.py rollback \

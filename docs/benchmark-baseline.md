@@ -63,6 +63,12 @@ Evidence required for every qualification run:
   configured context, runtime name and version or image digest, generation
   parameters, host and GPU discovered live, and cold or warm state. Missing
   or mismatched identity makes the run invalid evidence, result NOT RUN.
+  The harness enforces this: qualification is the default mode and
+  --artifact-sha256 is mandatory there, validated as 64 lowercase hex
+  characters before any benchmark request runs. Runs without artifact
+  identity must use --mode exploratory; their reports are labeled
+  exploratory with qualification_evidence false and are not qualification
+  evidence.
 - Prompt set: versioned prompt set with hashes, checkable expected answers,
   no secrets or private workspace content, at least 3 repeats per prompt at
   recorded generation parameters. Fewer repeats is NOT RUN, not a pass.
@@ -103,11 +109,12 @@ Evidence required for every qualification run:
   that deployment; without a predeclared budget, latency acceptance is
   NOT RUN even when the numbers are recorded. No universal latency number
   is hardcoded here.
-- Failure classification: every failed row is classified as correctness,
-  structured format, instruction adherence, context, streaming,
-  cancellation, error handling, timeout, resource, or harness. An
-  unclassified failure makes the evidence incomplete, result FAIL for gate
-  completeness.
+- Failure classification: every failed row carries a structured
+  failure_class, one of correctness, format, context, cancellation,
+  timeout, resource, or harness, in both the JSON report rows and the CSV
+  export, with per-class counts in the summary. Passed rows carry a null
+  failure_class. An unclassified failure makes the evidence incomplete,
+  result FAIL for gate completeness.
 - Artifact comparison: different artifacts, for example instruct versus
   thinking variants of one family, must not be presented as a pure runtime
   verdict. State every artifact difference next to the comparison.

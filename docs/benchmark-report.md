@@ -299,8 +299,14 @@ The corrected prompt set benchmark/prompts.json hashes to sha256
 Those retained JSON files predate prompts_sha256 and artifact_sha256
 fields in the harness report config, so their artifact and prompt-set
 identity is anchored by the hashes recorded here. New runs record both
-hashes in the report config, with the artifact hash supplied through
---artifact-sha256 and validated as 64 lowercase hex characters. No model download was
+hashes in the report config. Qualification is the harness default mode
+and --artifact-sha256 is mandatory there, validated as 64 lowercase hex
+characters before any benchmark request runs; a run without artifact
+identity must be labeled --mode exploratory and its report carries
+qualification_evidence false, so it cannot be presented as qualification
+evidence. Every failed row in new reports carries a structured
+failure_class (correctness, format, context, cancellation, timeout,
+resource, or harness) in JSON and CSV, with per-class summary counts. No model download was
 needed. If this artifact is ever absent, pull the same GGUF,
 hf.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF tag UD-Q3_K_XL, about
 13.8 GB, and requalify before use.

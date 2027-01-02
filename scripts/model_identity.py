@@ -16,7 +16,7 @@ PLACEHOLDER = re.compile(
     r"^(fleet|worker|instance|model|placeholder|verify|test|default|local)"
     r"[-_]?([a-z]|\d+)?$")
 PARAMS = re.compile(r"(\d+(?:\.\d+)?)\s*([bBmM])\b")
-SAFE_STATES = {"UNLOADED", "STOPPED", "IDLE"}
+SAFE_STATES = {"UNLOADED"}
 
 
 def slugify(value):
@@ -271,7 +271,27 @@ def load_credentials(args):
     return {"username": username, "password": password}
 
 
+def require_inference_key(inference_key):
+    if not inference_key or not str(inference_key).strip():
+        raise ValueError(
+            "inference API key is required before migration; set the "
+            "inference key environment variable so authenticated "
+            "GET /v1/models verification can run")
+    return inference_key
+
+
+def require_unloaded(changing):
+    unsafe = [(item["old_slug"], item.get("runtime_state"))
+              for item in changing
+              if item.get("runtime_state") not in SAFE_STATES]
+    if unsafe:
+        raise ValueError(
+            "refusing migration unless every Instance to rename is "
+            "exactly UNLOADED: %s" % unsafe)
+
+
 def verify_live(client, plan, inference_key):
+    require_inference_key(inference_key)
     instances = {i["id"]: i for i in client.get("/api/v1/instances")}
     for item in plan:
         current = instances.get(item["instance_id"])
@@ -284,13 +304,18 @@ def verify_live(client, plan, inference_key):
                 item["slug"], options, item["options"]))
         if current.get("model_id") != item["model_id"]:
             raise ValueError("model changed for %s" % item["slug"])
-    if inference_key:
-        status, body = client.request("GET", "/v1/models", key=inference_key)
-        ids = [d.get("id") for d in body.get("data", [])] \
-            if isinstance(body, dict) else []
-        if status != 200 or sorted(ids) != sorted(p["slug"] for p in plan):
-            raise ValueError("/v1/models verify failed: status %s ids %r" % (
-                status, ids))
+    status, body = client.request("GET", "/v1/models", key=inference_key)
+    if status in (401, 403):
+        raise ValueError(
+            "/v1/models verify failed: inference API key rejected "
+            "with status %s" % status)
+    ids = [d.get("id") for d in body.get("data", [])] \
+        if isinstance(body, dict) else []
+    if status != 200 or sorted(ids) != sorted(p["slug"] for p in plan):
+        raise ValueError("/v1/models verify failed: status %s ids %r "
+                         "expected %r" % (
+                             status, ids,
+                             sorted(p["slug"] for p in plan)))
     return True
 
 
@@ -311,52 +336,144 @@ def update_env_slug(path, mapping):
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
             handle.write("\n".join(lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     return old_value
 
 
-def apply_plan(client, instances, plan, inference_key, env_file=None):
-    unsafe = [p for p in plan if p["runtime_state"] not in SAFE_STATES
-              and p["old_slug"] != p["slug"]]
-    if unsafe:
-        raise ValueError("refusing rename while not unloaded: %s" % [
-            (p["old_slug"], p["runtime_state"]) for p in unsafe])
-    by_id = {i["id"]: i for i in instances}
-    renamed = []
+def peek_env_slug(path):
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("LLAMARACK_INSTANCE_SLUG="):
+                return line.split("=", 1)[1].strip()
+    return None
+
+
+def write_record(path, record):
+    if not path:
+        return
+    record["updated_at"] = datetime.now(timezone.utc).isoformat()
+    directory = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(directory, ".%s.tmp" % os.path.basename(path))
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(record, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
     try:
-        for item in plan:
-            if item["old_slug"] == item["slug"]:
-                continue
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+RECOVERY = ("Unload every Instance in this record to exactly UNLOADED, "
+            "then run: python3 scripts/model_identity.py rollback "
+            "--record <this record file> with management credentials "
+            "and the inference API key set. The record holds the "
+            "original slug and name for every Instance UUID.")
+
+
+def apply_plan(client, instances, plan, inference_key, env_file=None,
+               record_path=None):
+    require_inference_key(inference_key)
+    changing = [p for p in plan if p["old_slug"] != p["slug"]]
+    require_unloaded(changing)
+    by_id = {i["id"]: i for i in instances}
+    record = {
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "status": "planned",
+        "phase": "planned",
+        "base_url": client.base_url,
+        "env_file": env_file,
+        "env_old_slug": peek_env_slug(env_file),
+        "instances": [{k: v for k, v in p.items()} for p in plan],
+        "renamed": [],
+        "recovery": RECOVERY,
+    }
+    write_record(record_path, record)
+    renamed = []
+    attempted = None
+    try:
+        for item in changing:
+            attempted = item
             client.rename(by_id[item["instance_id"]], item["slug"],
                           item["display_name"], item.get("options"))
             renamed.append(item)
+            record["status"] = "renaming"
+            record["phase"] = "renamed"
+            record["renamed"] = [p["slug"] for p in renamed]
+            write_record(record_path, record)
+        attempted = None
+        record["phase"] = "verifying"
+        write_record(record_path, record)
         verify_live(client, plan, inference_key)
-    except Exception:
-        for item in reversed(renamed):
+        mapping = {p["old_slug"]: p["slug"] for p in plan}
+        record["phase"] = "updating_env"
+        write_record(record_path, record)
+        update_env_slug(env_file, mapping)
+        verify_live(client, plan, inference_key)
+    except Exception as error:
+        rollback_items = list(renamed)
+        if attempted is not None and attempted not in rollback_items:
+            rollback_items.append(attempted)
+        rollback_errors = []
+        for item in reversed(rollback_items):
             try:
                 current = dict(by_id[item["instance_id"]])
                 client.rename(current, item["old_slug"], item["old_name"],
                               item.get("options"))
             except Exception as rollback_error:
-                print("ROLLBACK FAIL %s: %s" % (item["slug"], rollback_error),
-                      file=sys.stderr)
+                rollback_errors.append("%s: %s" % (
+                    item["slug"], rollback_error))
+        if env_file:
+            try:
+                update_env_slug(
+                    env_file,
+                    {p["slug"]: p["old_slug"] for p in plan})
+            except Exception as rollback_error:
+                rollback_errors.append("env restore: %s" % rollback_error)
+        record["error"] = str(error)
+        record["rollback_errors"] = rollback_errors
+        record["status"] = ("rollback_failed" if rollback_errors
+                            else "rolled_back")
+        record["phase"] = record["status"]
+        try:
+            write_record(record_path, record)
+        except Exception as record_error:
+            print("RECOVERY RECORD WRITE FAIL %s: %s" % (
+                record_path, record_error), file=sys.stderr)
+            print(json.dumps(record, indent=2, sort_keys=True),
+                  file=sys.stderr)
+        if rollback_errors:
+            raise ValueError(
+                "migration failed (%s) and rollback failed (%s); "
+                "recovery record preserved at %s" % (
+                    error, "; ".join(rollback_errors),
+                    record_path or "the printed record")) from error
         raise
-    mapping = {p["old_slug"]: p["slug"] for p in plan}
-    env_old = update_env_slug(env_file, mapping)
-    return {
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
-        "base_url": client.base_url,
-        "env_file": env_file,
-        "env_old_slug": env_old,
-        "instances": [{k: v for k, v in p.items()} for p in plan],
-        "renamed": [p["slug"] for p in renamed],
-    }
+    record["status"] = "applied"
+    record["phase"] = "applied"
+    record["renamed"] = [p["slug"] for p in renamed]
+    record["env_new_slug"] = peek_env_slug(env_file)
+    write_record(record_path, record)
+    return record
 
 
-def rollback_record(client, record, inference_key):
+def rollback_record(client, record, inference_key, record_path=None):
+    require_inference_key(inference_key)
     instances = {i["id"]: i for i in client.get("/api/v1/instances")}
     plan = []
+    changing = []
     for item in record["instances"]:
         current = instances.get(item["instance_id"])
         if not current:
@@ -364,19 +481,44 @@ def rollback_record(client, record, inference_key):
                              % item["instance_id"])
         state = client.get("/api/v1/instances/%s/runtime" % urllib.parse.quote(
             str(item["instance_id"]), safe="")).get("state")
-        if state not in SAFE_STATES and current.get("slug") != item["old_slug"]:
-            raise ValueError("refusing rollback while %s is %s" % (
-                current.get("slug"), state))
-        if current.get("slug") != item["old_slug"]:
-            client.rename(current, item["old_slug"], item["old_name"],
-                          item.get("options"))
         restored = dict(item)
         restored["slug"] = item["old_slug"]
+        restored["runtime_state"] = state
         plan.append(restored)
-    verify_live(client, plan, inference_key)
-    if record.get("env_file") and record.get("env_old_slug"):
-        update_env_slug(record["env_file"],
-                        {p["slug"]: p["old_slug"] for p in record["instances"]})
+        if current.get("slug") != item["old_slug"]:
+            changing.append(restored)
+    require_unloaded(changing)
+    record["status"] = "rollback_started"
+    record["phase"] = "rollback_started"
+    record.setdefault("recovery", RECOVERY)
+    write_record(record_path, record)
+    try:
+        for item in record["instances"]:
+            current = instances[item["instance_id"]]
+            if current.get("slug") != item["old_slug"]:
+                client.rename(current, item["old_slug"], item["old_name"],
+                              item.get("options"))
+        verify_live(client, plan, inference_key)
+        if record.get("env_file") and record.get("env_old_slug"):
+            update_env_slug(record["env_file"],
+                            {p["slug"]: p["old_slug"]
+                             for p in record["instances"]})
+        verify_live(client, plan, inference_key)
+    except Exception as error:
+        record["status"] = "rollback_failed"
+        record["phase"] = "rollback_failed"
+        record["error"] = str(error)
+        try:
+            write_record(record_path, record)
+        except Exception as record_error:
+            print("RECOVERY RECORD WRITE FAIL %s: %s" % (
+                record_path, record_error), file=sys.stderr)
+            print(json.dumps(record, indent=2, sort_keys=True),
+                  file=sys.stderr)
+        raise
+    record["status"] = "rolled_back"
+    record["phase"] = "rolled_back"
+    write_record(record_path, record)
     return plan
 
 
@@ -393,9 +535,11 @@ def main(argv=None):
     parser.add_argument("--record")
     parser.add_argument("--confirm-rename", action="store_true")
     args = parser.parse_args(argv)
+    inference_key = os.environ.get(args.inference_key_env, "")
+    if args.command in ("apply", "rollback"):
+        require_inference_key(inference_key)
     client = Client(args.base_url)
     client.login(load_credentials(args))
-    inference_key = os.environ.get(args.inference_key_env, "")
     if args.command == "plan":
         _, plan = client.live_plan()
         print(json.dumps(plan, indent=2, sort_keys=True))
@@ -407,17 +551,16 @@ def main(argv=None):
             raise ValueError("apply requires --record for rollback")
         instances, plan = client.live_plan()
         record = apply_plan(client, instances, plan, inference_key,
-                            env_file=args.env_file)
-        with open(args.record, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+                            env_file=args.env_file,
+                            record_path=args.record)
         print(json.dumps(record, indent=2, sort_keys=True))
         return 0
     if not args.record:
         raise ValueError("rollback requires --record")
     with open(args.record, encoding="utf-8") as handle:
         record = json.load(handle)
-    plan = rollback_record(client, record, inference_key)
+    plan = rollback_record(client, record, inference_key,
+                           record_path=args.record)
     print(json.dumps({"rolled_back": [p["slug"] for p in plan]}, indent=2))
     return 0
 

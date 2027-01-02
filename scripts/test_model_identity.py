@@ -1,4 +1,8 @@
+import json
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 import model_identity as mi
 
@@ -109,7 +113,7 @@ class IdentityTest(unittest.TestCase):
         plan[0]["runtime_state"] = "READY"
         plan[0]["options"] = OPTIONS
         with self.assertRaises(ValueError):
-            mi.apply_plan(FakeClient(), [instance("a-id", "fleet-a")], plan, "")
+            mi.apply_plan(FakeClient(), [instance("a-id", "fleet-a")], plan, "inference-key")
 
     def test_apply_rename_verify_and_rollback_shape(self):
         instances = [instance("a-id", "fleet-a", 1),
@@ -149,6 +153,220 @@ class IdentityTest(unittest.TestCase):
         mi.rollback_record(client, record, "inference-key")
         self.assertEqual(sorted(v["slug"] for v in client.state.values()),
                          ["fleet-a", "fleet-b"])
+
+
+def make_plan(state="UNLOADED"):
+    instances = [instance("a-id", "fleet-a", 1),
+                 instance("b-id", "fleet-b", 2)]
+    plan = mi.plan_identities(
+        [MODEL], instances,
+        {"a-id": OPTIONS, "b-id": OPTIONS}, {"model-1": DETAILS})
+    for item in plan:
+        item["runtime_state"] = state
+        item["options"] = OPTIONS
+    return instances, plan
+
+
+class FakeClient:
+    base_url = "http://127.0.0.1:8888"
+
+    def __init__(self, instances, public_ids=None, public_status=200,
+                 state="UNLOADED", fail_rename_back=False,
+                 record_path=None):
+        self.state = {i["id"]: dict(i) for i in instances}
+        self.public_ids = public_ids
+        self.public_status = public_status
+        self.runtime_state = state
+        self.fail_rename_back = fail_rename_back
+        self.record_path = record_path
+        self.record_seen_at_rename = None
+        self.renames = []
+
+    def rename(self, inst, slug, name, options=None):
+        if self.record_path and self.record_seen_at_rename is None:
+            with open(self.record_path, encoding="utf-8") as handle:
+                self.record_seen_at_rename = json.load(handle)
+        if self.fail_rename_back and slug.startswith("fleet-"):
+            raise ValueError("rename back refused")
+        self.renames.append(slug)
+        self.state[inst["id"]]["slug"] = slug
+        self.state[inst["id"]]["name"] = name
+        return dict(self.state[inst["id"]])
+
+    def get(self, path):
+        if path == "/api/v1/instances":
+            return [dict(v) for v in self.state.values()]
+        if path.endswith("/options"):
+            return dict(OPTIONS)
+        if path.endswith("/runtime"):
+            return {"state": self.runtime_state}
+        raise AssertionError(path)
+
+    def request(self, method, path, body=None, key=None):
+        self.assert_key = key
+        if key != "inference-key":
+            return 401, {"error": "invalid key"}
+        if self.public_status != 200:
+            return self.public_status, {"error": "rejected"}
+        ids = self.public_ids
+        if ids is None:
+            ids = [v["slug"] for v in self.state.values()]
+        return 200, {"data": [{"id": i} for i in ids]}
+
+
+class MigrationSafetyTest(unittest.TestCase):
+    def test_apply_rejects_non_unloaded_states(self):
+        for state in ("STOPPED", "IDLE", "READY", "LOADING", "UNKNOWN",
+                      "", None):
+            instances, plan = make_plan(state)
+            client = FakeClient(instances, state=state)
+            with self.assertRaises(ValueError, msg=repr(state)):
+                mi.apply_plan(client, instances, plan, "inference-key")
+            self.assertEqual(client.renames, [], repr(state))
+
+    def test_rollback_rejects_non_unloaded_states(self):
+        for state in ("STOPPED", "IDLE", "READY", "UNKNOWN", None):
+            instances, plan = make_plan()
+            client = FakeClient(instances)
+            record = mi.apply_plan(client, instances, plan,
+                                   "inference-key")
+            client.runtime_state = state
+            client.renames.clear()
+            with self.assertRaises(ValueError, msg=repr(state)):
+                mi.rollback_record(client, record, "inference-key")
+            self.assertEqual(client.renames, [], repr(state))
+
+    def test_missing_key_rejected_before_mutation(self):
+        instances, plan = make_plan()
+        client = FakeClient(instances)
+        for key in ("", None, "  "):
+            with self.assertRaises(ValueError):
+                mi.apply_plan(client, instances, plan, key)
+            with self.assertRaises(ValueError):
+                mi.verify_live(client, plan, key)
+        self.assertEqual(client.renames, [])
+        record = mi.apply_plan(client, instances, plan, "inference-key")
+        client.renames.clear()
+        with self.assertRaises(ValueError):
+            mi.rollback_record(client, record, "")
+        self.assertEqual(client.renames, [])
+
+    def test_record_persisted_before_rename_and_applied(self):
+        instances, plan = make_plan()
+        with tempfile.TemporaryDirectory() as folder:
+            record_path = os.path.join(folder, "migration.json")
+            env_path = os.path.join(folder, ".env")
+            with open(env_path, "w", encoding="utf-8") as handle:
+                handle.write("LLAMARACK_INSTANCE_SLUG=fleet-a\n")
+            client = FakeClient(instances, record_path=record_path)
+            record = mi.apply_plan(client, instances, plan,
+                                   "inference-key", env_file=env_path,
+                                   record_path=record_path)
+            seen = client.record_seen_at_rename
+            self.assertEqual(seen["status"], "planned")
+            self.assertEqual(seen["env_old_slug"], "fleet-a")
+            self.assertEqual(
+                sorted(i["old_slug"] for i in seen["instances"]),
+                ["fleet-a", "fleet-b"])
+            self.assertEqual(
+                sorted(i["slug"] for i in seen["instances"]),
+                sorted(p["slug"] for p in plan))
+            self.assertEqual(record["status"], "applied")
+            with open(record_path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["status"], "applied")
+            with open(env_path, encoding="utf-8") as handle:
+                self.assertIn(plan[0]["slug"], handle.read())
+
+    def test_invalid_key_and_wrong_ids_roll_back(self):
+        for kwargs in ({"public_status": 401},
+                       {"public_ids": ["wrong-model-id"]}):
+            instances, plan = make_plan()
+            with tempfile.TemporaryDirectory() as folder:
+                record_path = os.path.join(folder, "migration.json")
+                env_path = os.path.join(folder, ".env")
+                with open(env_path, "w", encoding="utf-8") as handle:
+                    handle.write("LLAMARACK_INSTANCE_SLUG=fleet-a\n")
+                client = FakeClient(instances, **kwargs)
+                with self.assertRaises(ValueError):
+                    mi.apply_plan(client, instances, plan,
+                                  "inference-key", env_file=env_path,
+                                  record_path=record_path)
+                self.assertEqual(
+                    sorted(v["slug"] for v in client.state.values()),
+                    ["fleet-a", "fleet-b"])
+                with open(record_path, encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                self.assertEqual(saved["status"], "rolled_back")
+                self.assertTrue(saved["error"])
+                with open(env_path, encoding="utf-8") as handle:
+                    self.assertIn("fleet-a", handle.read())
+
+    def test_env_failure_rolls_back_server(self):
+        instances, plan = make_plan()
+        with tempfile.TemporaryDirectory() as folder:
+            record_path = os.path.join(folder, "migration.json")
+            env_path = os.path.join(folder, ".env")
+            with open(env_path, "w", encoding="utf-8") as handle:
+                handle.write("LLAMARACK_INSTANCE_SLUG=fleet-a\n")
+            client = FakeClient(instances)
+            real_update = mi.update_env_slug
+            calls = []
+
+            def flaky(path, mapping):
+                calls.append(path)
+                if len(calls) == 1:
+                    raise OSError("env write failed")
+                return real_update(path, mapping)
+
+            with mock.patch.object(mi, "update_env_slug", flaky):
+                with self.assertRaises(OSError):
+                    mi.apply_plan(client, instances, plan,
+                                  "inference-key", env_file=env_path,
+                                  record_path=record_path)
+            self.assertEqual(
+                sorted(v["slug"] for v in client.state.values()),
+                ["fleet-a", "fleet-b"])
+            with open(record_path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["status"],
+                                 "rolled_back")
+
+    def test_rollback_failure_preserves_recovery_record(self):
+        instances, plan = make_plan()
+        with tempfile.TemporaryDirectory() as folder:
+            record_path = os.path.join(folder, "migration.json")
+            client = FakeClient(instances,
+                                public_ids=["wrong-model-id"],
+                                fail_rename_back=True)
+            with self.assertRaises(ValueError) as raised:
+                mi.apply_plan(client, instances, plan, "inference-key",
+                              record_path=record_path)
+            self.assertIn("recovery record preserved",
+                          str(raised.exception))
+            with open(record_path, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            self.assertEqual(saved["status"], "rollback_failed")
+            self.assertTrue(saved["rollback_errors"])
+            self.assertIn("rollback", saved["recovery"])
+            self.assertEqual(
+                sorted(i["old_slug"] for i in saved["instances"]),
+                ["fleet-a", "fleet-b"])
+
+    def test_rollback_record_updates_status(self):
+        instances, plan = make_plan()
+        with tempfile.TemporaryDirectory() as folder:
+            record_path = os.path.join(folder, "migration.json")
+            client = FakeClient(instances)
+            record = mi.apply_plan(client, instances, plan,
+                                   "inference-key",
+                                   record_path=record_path)
+            mi.rollback_record(client, record, "inference-key",
+                               record_path=record_path)
+            with open(record_path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["status"],
+                                 "rolled_back")
+            self.assertEqual(
+                sorted(v["slug"] for v in client.state.values()),
+                ["fleet-a", "fleet-b"])
 
 
 if __name__ == "__main__":
