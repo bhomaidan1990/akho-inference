@@ -103,7 +103,15 @@ Evidence required for every qualification run:
 - Cancellation: client cancellation, recovery correctness on the next
   request, and server-side stop are three separate results. Recovery with a
   wrong answer is FAIL; server-side stop without direct evidence is
-  NOT RUN. Both must PASS for unattended delegation.
+  NOT RUN. Both must PASS for unattended delegation. Server-side stop is
+  PASS only with --cancellation-evidence, a JSON object or journal whose
+  request_id matches the cancelled request identity from the endpoint
+  response headers, with a client cancellation stop_reason, zero
+  tokens_generated_after_stop, and completed_normally false. Evidence
+  that cannot be correlated to the cancelled request is NOT RUN, and
+  mismatched or completed evidence is FAIL. A local server fixture test
+  proves the harness detects a real disconnect, it is not live model
+  server proof.
 - Error probes: bad model and bad auth must return the expected client
   error class, redirects must not be followed with credentials, and a 3xx
   or 5xx answer to an error probe is FAIL.
@@ -114,8 +122,13 @@ Evidence required for every qualification run:
   acceptance additionally requires a predeclared budget declared before the run for
   that deployment. The harness fails closed: qualification mode requires
   --warm-p95-latency-budget-seconds, validated as a finite positive number
-  before any request, and the report gates observed warm p95 against it as
-  PASS or FAIL. Exploratory runs without a budget record latency acceptance
+  before any request, or a declared latency budget config file through
+  --latency-budget-config carrying warm_p95_latency_budget_seconds and
+  declared_for, the deployment the budget was declared for. A flag and a
+  config that disagree, an unknown config key, or an undeclared budget in
+  qualification mode fails closed before any request. The report records
+  the budget source, declared_for, and config sha256, and gates observed
+  warm p95 against it as PASS or FAIL. Exploratory runs without a budget record latency acceptance
   as NOT RUN. No universal latency number is hardcoded here. Latency evidence
   needs at least 3 warm samples with consistent median, p95 and max; invalid
   or thin samples never PASS.
@@ -132,7 +145,10 @@ Evidence required for every qualification run:
 - Interactive scheduling priority: the endpoint overlap hook does not prove
   Akho scheduler priority, and backend overlap alone does not either.
   Scheduler priority is PASS only with backend journal evidence supplied
-  through --scheduler-priority-evidence, carrying distinct backend run and
+  through --scheduler-priority-evidence as a JSON object, a JSON event
+  list, or JSONL journal events (enqueued, admitted, completed, preempted,
+  resumed, scheduler_decision, each with role, request_id, priority, and a
+  numeric or timezone-aware timestamp), carrying distinct backend run and
   request identity, background and interactive priorities, enqueue, admission
   and completion order, and the scheduler decision, and showing either a
   queue jump (background enqueued first, interactive admitted before the
@@ -140,6 +156,11 @@ Evidence required for every qualification run:
   interactive, then resumed after interactive completion). Without that
   backend evidence the gate is NOT RUN and the missing fields are named in
   the report. Incomplete, overlap-only, or out-of-order evidence is FAIL.
+  Conflicting journal identities, priorities, or duplicate timestamps fail
+  closed at ingestion, and the report records the evidence sha256. Quality
+  gate counts must be internally consistent: per-kind passed, total, rate,
+  and failure class counts, and overall counts equal to the per-kind sums,
+  or the gate is FAIL.
 
 Acceptance rule: a model is accepted for unattended bounded delegation only
 for kinds meeting every threshold above, and only when streaming,

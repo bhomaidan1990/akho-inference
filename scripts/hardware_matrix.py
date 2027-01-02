@@ -152,9 +152,40 @@ def build_matrix(devices, host_label=None, arch=None, container_devices=None,
             ("spanning_placement", "requires live placement and capacity evidence on every target device"),
             ("jetson_qualification", "requires live discovery and inference on the Jetson itself; discovery elsewhere is not proof")):
         rows.append({"gate": gate, "status": "NOT RUN", "evidence": reason})
+    required_evidence = {
+        "gpu_discovery": ["live nvidia-smi discovery with known uuid, name and driver per device"],
+        "container_gpu_access": ["live container nvidia-smi with device uuids matching the host"],
+        "single_gpu_discovery": ["at least one live discovered GPU with known identity"],
+        "multi_gpu_discovery": ["at least two GPUs discovered live on one host"],
+        "llamarack_device_listing": ["live LlamaRack hardware API device listing matching discovered uuids"],
+        "inference_streaming_cancellation": ["real inference, streaming and cancellation on this host"],
+        "unload_reload_cleanup": ["live unload, reload and cleanup restoring exact initial states"],
+        "concurrent_agents": ["live concurrent agents on discovered devices with per-device evidence"],
+        "spanning_placement": ["live placement with capacity evidence on every target device and queue isolation"],
+        "jetson_qualification": ["live discovery on the Jetson itself: architecture, memory model, driver, container runtime, device listing and real inference"],
+    }
+    for row in rows:
+        if row["status"] == "PASS":
+            continue
+        gate = row["gate"]
+        if row["status"] == "FAIL":
+            reason_code = "evidence_failed_or_identity_unknown"
+        elif gate == "multi_gpu_discovery" and count < 2:
+            reason_code = "insufficient_live_devices"
+        elif gate == "jetson_qualification":
+            reason_code = "live_jetson_evidence_absent"
+        elif not live_discovery or (gate == "container_gpu_access" and not live_container):
+            reason_code = "caller_supplied_not_live_proof"
+        else:
+            reason_code = "live_evidence_absent"
+        row["reason_code"] = reason_code
+        row["required_evidence"] = required_evidence.get(gate, ["live evidence for this gate"])
+    blockers = [row["gate"] for row in rows if row["status"] != "PASS"]
+    qualification_status = "PASS" if not blockers else "FAIL" if any(r["status"] == "FAIL" for r in rows) else "NOT RUN"
     return {"host": host, "arch": arch, "gpu_count": count,
             "discovery_source": discovery_source, "container_source": container_source,
             "devices": devices, "rows": rows,
+            "qualification_status": qualification_status, "blockers": blockers,
             "note": "single-GPU discovery, a mock, or a fixture is not Jetson or multi-GPU proof"}
 
 
@@ -162,6 +193,8 @@ def render_markdown(matrix):
     lines = [f"# Hardware qualification matrix: {matrix['host']}",
              "",
              f"Arch: {matrix['arch']}. GPUs discovered: {matrix['gpu_count']}.",
+             f"Qualification status: {matrix.get('qualification_status', 'NOT RUN')}. "
+             f"Blockers: {', '.join(matrix.get('blockers') or []) or 'none'}.",
              "",
              "| Gate | Status | Evidence |",
              "|---|---|---|"]
@@ -184,6 +217,8 @@ def main(argv=None):
     parser.add_argument("--container-nvidia-smi-file",
                         help="recorded container nvidia-smi CSV input; labeled caller supplied")
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
+    parser.add_argument("--require", default="",
+                        help="comma-separated gates that must PASS; exit nonzero while any is FAIL or NOT RUN")
     parser.add_argument("--out")
     args = parser.parse_args(argv)
     discovery_error = None
@@ -218,6 +253,17 @@ def main(argv=None):
     if args.out:
         pathlib.Path(args.out).write_text(text)
     print(text, end="" if text.endswith("\n") else "\n")
+    required = [gate.strip() for gate in args.require.split(",") if gate.strip()]
+    known = {row["gate"] for row in matrix["rows"]}
+    unknown = [gate for gate in required if gate not in known]
+    if unknown:
+        print(f"unknown required gate(s): {', '.join(unknown)}", file=sys.stderr)
+        return 2
+    unmet = [gate for gate in required
+             if next(row for row in matrix["rows"] if row["gate"] == gate)["status"] != "PASS"]
+    if unmet:
+        print(f"required gate(s) not PASS: {', '.join(unmet)}", file=sys.stderr)
+        return 1
     return 1 if any(row["status"] == "FAIL" for row in matrix["rows"]) else 0
 
 

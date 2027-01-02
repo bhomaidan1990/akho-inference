@@ -4,7 +4,7 @@
 # streaming TTFT, wall-clock token rates from provider usage, context,
 # cancellation, errors, concurrency queueing, an interactive overlap hook,
 # correctness, repeats with statistics, and host resources when available.
-import argparse, concurrent.futures, csv, hashlib, ipaddress, json, math, os, pathlib, re, statistics
+import argparse, concurrent.futures, csv, datetime, hashlib, ipaddress, json, math, os, pathlib, re, statistics
 import subprocess, threading, time, urllib.error, urllib.parse, urllib.request
 
 def validate_base_url(base_url):
@@ -75,6 +75,48 @@ def validate_latency_budget(value, required=False):
         raise ValueError("warm p95 latency budget must be a finite number of seconds between 0 and 3600")
     return float(value)
 
+LATENCY_BUDGET_CONFIG_KEYS = {"warm_p95_latency_budget_seconds", "declared_for", "note"}
+
+def load_latency_budget_config(path):
+    try:
+        raw = pathlib.Path(path).read_bytes()
+    except OSError as error:
+        raise ValueError(f"latency budget config cannot be read: {path}") from error
+    try:
+        data = json.loads(raw.decode())
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("latency budget config must be a JSON object") from error
+    if not isinstance(data, dict):
+        raise ValueError("latency budget config must be a JSON object")
+    unknown = sorted(set(data) - LATENCY_BUDGET_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"latency budget config has unknown keys: {', '.join(unknown)}")
+    if "warm_p95_latency_budget_seconds" not in data:
+        raise ValueError("latency budget config must declare warm_p95_latency_budget_seconds before the run")
+    declared_for = data.get("declared_for")
+    if not isinstance(declared_for, str) or not declared_for.strip():
+        raise ValueError("latency budget config must name declared_for, the deployment the budget was declared for")
+    note = data.get("note")
+    if note is not None and not isinstance(note, str):
+        raise ValueError("latency budget config note must be a string")
+    return {"warm_p95_latency_budget_seconds": validate_latency_budget(
+                data["warm_p95_latency_budget_seconds"], required=True),
+            "declared_for": declared_for.strip(), "note": note,
+            "config_sha256": hashlib.sha256(raw).hexdigest()}
+
+def resolve_latency_budget(cli_value, config_path=None, required=False):
+    cli_budget = validate_latency_budget(cli_value)
+    config = load_latency_budget_config(config_path) if config_path else None
+    if cli_budget is not None and config and cli_budget != config["warm_p95_latency_budget_seconds"]:
+        raise ValueError("latency budget flag and config disagree; declare one budget before the run")
+    value = cli_budget if cli_budget is not None else config["warm_p95_latency_budget_seconds"] if config else None
+    if value is None and required:
+        validate_latency_budget(None, required=True)
+    source = "cli+config" if cli_budget is not None and config else "cli" if cli_budget is not None else "config" if config else None
+    return value, {"source": source,
+                   "declared_for": config["declared_for"] if config else None,
+                   "config_sha256": config["config_sha256"] if config else None}
+
 def validate_args(args):
     ranges = (("repeats", args.repeats, 1, 100), ("concurrency", args.concurrency, 1, 32),
               ("max_tokens", args.max_tokens, 1, 32768), ("temperature", args.temperature, 0, 2),
@@ -89,8 +131,9 @@ def validate_args(args):
         raise ValueError("mode must be qualification or exploratory")
     validate_artifact_sha256(getattr(args, "artifact_sha256", None),
                              required=(mode == "qualification"))
-    validate_latency_budget(getattr(args, "warm_p95_latency_budget_seconds", None),
-                            required=(mode == "qualification"))
+    resolve_latency_budget(getattr(args, "warm_p95_latency_budget_seconds", None),
+                           getattr(args, "latency_budget_config", None),
+                           required=(mode == "qualification"))
     seed = getattr(args, "context_seed", None)
     if seed is not None and (not str(seed).strip() or len(str(seed)) > 128 or "\n" in str(seed)):
         raise ValueError("context seed must be 1 to 128 characters on one line")
@@ -195,6 +238,13 @@ def cancel_probe(base_url, model, api_key, timeout=180, temperature=0):
     req = make_request(base_url, model, api_key, prompt, True, 1024, temperature)
     start = time.perf_counter(); content_chunks = 0; empty_chunks = 0; first_content = None
     resp = open_no_redirect(req, timeout)
+    server_request_id = None
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        for name in ("x-request-id", "x-correlation-id", "request-id"):
+            value = headers.get(name)
+            if isinstance(value, str) and value.strip():
+                server_request_id = value.strip(); break
     try:
         for raw in resp:
             line = raw.decode(errors="ignore").strip()
@@ -225,7 +275,9 @@ def cancel_probe(base_url, model, api_key, timeout=180, temperature=0):
             "cancel_after_seconds": round(cancel_requested - start, 3),
             "client_close_seconds": round(close_done - cancel_requested, 3),
             "client_stream_closed": stream_closed, "server_stop_verified": False,
-            "note": "client stream closure and recovery are measured; server-side stop is not directly verified",
+            "server_stop_status": "NOT RUN", "server_request_id": server_request_id,
+            "server_stop_reason": "no correlated server-side stop evidence supplied",
+            "note": "client stream closure and recovery are measured; server-side stop needs correlated server evidence",
             "recovery_started_after_cancel_seconds": round(recovery_started - cancel_requested, 3),
             "recovery_seconds": recovery["seconds"], "recovery_ok": recovery_ok}
 
@@ -499,25 +551,36 @@ def summarize(rows):
             "by_kind": {kind: group([row for row in rows if row["kind"] == kind]) for kind in kinds}}
 
 def quality_gate(summary, threshold=0.8):
-    if not 0 < threshold <= 1:
-        raise ValueError("quality threshold must be between 0 and 1")
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or not 0 < threshold <= 1:
+        raise ValueError("quality threshold must be a finite number between 0 and 1")
     by_kind = {}
     for kind, group in sorted((summary.get("by_kind") or {}).items()):
         rate = group.get("success_rate")
         total = group.get("total", 0)
+        classes = group.get("failure_classes", {})
         valid = (isinstance(rate, (int, float)) and not isinstance(rate, bool)
                  and math.isfinite(rate) and 0 <= rate <= 1
                  and isinstance(total, int) and not isinstance(total, bool) and total > 0
                  and isinstance(group.get("passed", 0), int) and not isinstance(group.get("passed", 0), bool)
-                 and 0 <= group.get("passed", 0) <= total)
+                 and 0 <= group.get("passed", 0) <= total
+                 and abs(rate - group.get("passed", 0) / total) <= 0.0015
+                 and isinstance(classes, dict)
+                 and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in classes.values())
+                 and sum(classes.values()) == total - group.get("passed", 0))
         passed = valid and rate >= threshold
         by_kind[kind] = {"status": "PASS" if passed else "FAIL", "success_rate": rate,
                          "passed": group.get("passed", 0), "total": group.get("total", 0),
                          "failure_classes": group.get("failure_classes", {})}
-    overall_rate = (summary.get("overall") or {}).get("success_rate")
+    overall = summary.get("overall") or {}
+    overall_rate = overall.get("success_rate")
+    kind_passed = sum(v["passed"] for v in by_kind.values() if isinstance(v["passed"], int) and not isinstance(v["passed"], bool))
+    kind_total = sum(v["total"] for v in by_kind.values() if isinstance(v["total"], int) and not isinstance(v["total"], bool))
     overall_pass = (isinstance(overall_rate, (int, float))
                     and not isinstance(overall_rate, bool) and math.isfinite(overall_rate)
-                    and threshold <= overall_rate <= 1)
+                    and threshold <= overall_rate <= 1
+                    and overall.get("passed") == kind_passed
+                    and overall.get("total") == kind_total and kind_total > 0
+                    and abs(overall_rate - kind_passed / kind_total) <= 0.0015)
     return {"threshold": threshold,
             "status": "PASS" if overall_pass and by_kind and all(v["status"] == "PASS" for v in by_kind.values()) else "FAIL",
             "overall": {"status": "PASS" if overall_pass else "FAIL", "success_rate": overall_rate},
@@ -622,6 +685,145 @@ def verify_scheduler_priority_evidence(evidence):
                       if valid else "backend evidence must show queue jump or preemption; "
                                     "overlap, identity, priority or timestamp order alone is invalid"}
 
+def _evidence_timestamp(value):
+    if _valid_seconds(value):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.timestamp()
+    return None
+
+def derive_scheduler_evidence(events):
+    if not isinstance(events, list) or not events:
+        raise ValueError("scheduler journal must be a non-empty list of events")
+    evidence, seen = {}, {}
+    for event in events:
+        if not isinstance(event, dict):
+            raise ValueError("scheduler journal events must be JSON objects")
+        kind = str(event.get("event") or event.get("type") or "").strip().lower()
+        run_id = event.get("backend_run_id") or event.get("run_id")
+        if run_id is not None:
+            if not isinstance(run_id, str) or not run_id.strip():
+                raise ValueError("scheduler journal backend_run_id must be a non-empty string")
+            if evidence.get("backend_run_id") not in (None, run_id.strip()):
+                raise ValueError("scheduler journal mixes backend run identities")
+            evidence["backend_run_id"] = run_id.strip()
+        if kind in ("scheduler_decision", "decision"):
+            decision = event.get("scheduler_decision") or event.get("decision") or event.get("reason")
+            if not isinstance(decision, str) or not decision.strip():
+                raise ValueError("scheduler journal decision event must carry the decision text")
+            if evidence.get("scheduler_decision") not in (None, decision.strip()):
+                raise ValueError("scheduler journal has conflicting scheduler decisions")
+            evidence["scheduler_decision"] = decision.strip()
+            continue
+        if kind not in ("enqueued", "admitted", "completed", "preempted", "resumed"):
+            raise ValueError(f"unknown scheduler journal event: {kind or 'missing'}")
+        role = str(event.get("role") or event.get("priority_class") or "").strip().lower()
+        if role not in ("background", "interactive"):
+            raise ValueError("scheduler journal event role must be background or interactive")
+        if kind in ("preempted", "resumed") and role != "background":
+            raise ValueError("only the background request can be preempted or resumed")
+        request_id = event.get("request_id")
+        at = _evidence_timestamp(event.get("at", event.get("timestamp")))
+        if not isinstance(request_id, str) or not request_id.strip() or at is None:
+            raise ValueError("scheduler journal event needs request_id and a numeric or timezone-aware timestamp")
+        request_id = request_id.strip()
+        if evidence.get(f"{role}_request_id") not in (None, request_id):
+            raise ValueError(f"scheduler journal mixes {role} request identities")
+        evidence[f"{role}_request_id"] = request_id
+        priority = event.get("priority")
+        if priority is not None:
+            if isinstance(priority, bool) or not isinstance(priority, (int, float)) or not math.isfinite(priority) or priority < 0:
+                raise ValueError("scheduler journal priority must be a finite non-negative number")
+            if evidence.get(f"{role}_priority") not in (None, priority):
+                raise ValueError(f"scheduler journal has conflicting {role} priorities")
+            evidence[f"{role}_priority"] = priority
+        key = (role, kind)
+        if key in seen and seen[key] != at:
+            raise ValueError(f"scheduler journal has conflicting {role} {kind} timestamps")
+        seen[key] = at
+        evidence[f"{role}_{kind}_at"] = at
+    return evidence
+
+def _load_evidence_file(path):
+    try:
+        raw = pathlib.Path(path).read_bytes()
+        text = raw.decode().strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError(f"evidence file cannot be read: {path}") from error
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            data = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except json.JSONDecodeError as error:
+            raise ValueError("evidence file must be JSON, a JSON event list, or JSONL journal events") from error
+        if not data:
+            raise ValueError("evidence file is empty")
+    return data, hashlib.sha256(raw).hexdigest()
+
+def load_scheduler_evidence(path):
+    data, sha256 = _load_evidence_file(path)
+    if isinstance(data, dict) and isinstance(data.get("events"), list):
+        return derive_scheduler_evidence(data["events"]), sha256
+    if isinstance(data, list):
+        return derive_scheduler_evidence(data), sha256
+    if isinstance(data, dict):
+        evidence = dict(data)
+        for field in list(evidence):
+            if field.endswith("_at") and isinstance(evidence[field], str):
+                parsed = _evidence_timestamp(evidence[field])
+                if parsed is not None:
+                    evidence[field] = parsed
+        return evidence, sha256
+    raise ValueError("scheduler evidence must be a JSON object or journal events")
+
+SERVER_STOP_REASONS = {"client_disconnect", "client_cancelled", "client_canceled", "cancelled", "canceled"}
+
+def verify_server_stop_evidence(evidence, server_request_id):
+    if evidence is None:
+        return {"status": "NOT RUN", "server_stop_verified": False,
+                "reason": "no server-side stop evidence supplied; client close alone is not proof"}
+    entries = evidence.get("events") if isinstance(evidence, dict) else evidence
+    if isinstance(entries, list):
+        stops = [e for e in entries if isinstance(e, dict) and ("stopped_at" in e or "stop_reason" in e)]
+        if len(stops) != 1:
+            return {"status": "FAIL", "server_stop_verified": False,
+                    "reason": "server stop journal must contain exactly one stop entry"}
+        evidence = stops[0]
+    if not isinstance(evidence, dict):
+        return {"status": "FAIL", "server_stop_verified": False,
+                "reason": "server stop evidence must be a JSON object or journal"}
+    if not isinstance(server_request_id, str) or not server_request_id.strip():
+        return {"status": "NOT RUN", "server_stop_verified": False,
+                "reason": "endpoint gave no request identity, so server stop evidence cannot be correlated"}
+    stopped_at = _evidence_timestamp(evidence.get("stopped_at"))
+    started_at = _evidence_timestamp(evidence.get("started_at")) if "started_at" in evidence else None
+    tokens_after = evidence.get("tokens_generated_after_stop", evidence.get("generation_tokens_after_stop"))
+    valid = (evidence.get("request_id") == server_request_id
+             and stopped_at is not None
+             and (started_at is None or started_at <= stopped_at)
+             and str(evidence.get("stop_reason") or "").strip().lower() in SERVER_STOP_REASONS
+             and isinstance(tokens_after, int) and not isinstance(tokens_after, bool)
+             and tokens_after == 0
+             and evidence.get("completed_normally") is False)
+    return {"status": "PASS" if valid else "FAIL", "server_stop_verified": bool(valid),
+            "request_id": evidence.get("request_id"), "stopped_at": stopped_at,
+            "reason": "correlated server journal shows generation stopped after client cancellation with no tokens after stop"
+                      if valid else "server stop evidence must match the cancelled request identity, name a client cancellation stop reason, show zero tokens generated after stop, and completed_normally false"}
+
+def load_cancellation_evidence(path):
+    data, sha256 = _load_evidence_file(path)
+    if isinstance(data, (dict, list)):
+        return data, sha256
+    raise ValueError("cancellation evidence must be a JSON object or journal events")
+
+
 def _probe_status(probe):
     if not isinstance(probe, dict) or probe.get("skipped"):
         return "NOT RUN"
@@ -656,8 +858,9 @@ def build_evidence_matrix(mode, repeats, artifact_sha256, quality, latency, sche
         {"gate": "cancellation_recovery", "status": _probe_status(cancellation),
          "evidence": "client cancellation and recovery result"},
         {"gate": "server_side_stop",
-         "status": "PASS" if cancellation.get("server_stop_verified") is True else "NOT RUN",
-         "evidence": "direct server-side stop evidence required, client close alone is not proof"},
+         "status": cancellation.get("server_stop_status") if cancellation.get("server_stop_status") in ("PASS", "FAIL", "NOT RUN")
+                   else "PASS" if cancellation.get("server_stop_verified") is True else "NOT RUN",
+         "evidence": cancellation.get("server_stop_reason") or "direct server-side stop evidence required, client close alone is not proof"},
         {"gate": "error_probes", "status": _probe_status(probes.get("errors")),
          "evidence": "bad model and bad auth expected client-error classes"},
         {"gate": "latency_budget", "status": _probe_status(latency),
@@ -707,11 +910,22 @@ def main():
                    help="deployment warm p95 latency budget declared before the run, required for qualification")
     p.add_argument("--context-seed", help="seed for varied context probe needle and record variation; recorded in report")
     p.add_argument("--scheduler-priority-evidence",
-                   help="JSON file with Akho backend scheduler journal evidence; absent means scheduler priority NOT RUN")
+                   help="JSON object, event list, or JSONL Akho backend scheduler journal; absent means scheduler priority NOT RUN")
+    p.add_argument("--latency-budget-config",
+                   help="JSON config declaring warm_p95_latency_budget_seconds and declared_for before the run")
+    p.add_argument("--cancellation-evidence",
+                   help="JSON object or journal with correlated server-side stop evidence; absent means server stop NOT RUN")
     args = p.parse_args(); validate_args(args)
-    scheduler_evidence = None
+    budget, budget_provenance = resolve_latency_budget(
+        args.warm_p95_latency_budget_seconds, args.latency_budget_config,
+        required=(args.mode == "qualification"))
+    args.warm_p95_latency_budget_seconds = budget
+    scheduler_evidence, scheduler_evidence_sha256 = None, None
     if args.scheduler_priority_evidence:
-        scheduler_evidence = json.loads(pathlib.Path(args.scheduler_priority_evidence).read_text())
+        scheduler_evidence, scheduler_evidence_sha256 = load_scheduler_evidence(args.scheduler_priority_evidence)
+    cancellation_evidence, cancellation_evidence_sha256 = None, None
+    if args.cancellation_evidence:
+        cancellation_evidence, cancellation_evidence_sha256 = load_cancellation_evidence(args.cancellation_evidence)
     api_key = os.environ.get("BENCHMARK_API_KEY", "")
     cases = json.loads(pathlib.Path(args.prompts).read_text())
     if not isinstance(cases, list) or not cases or any(
@@ -754,7 +968,15 @@ def main():
         probes["interactive_priority_hook"] = guarded("priority", lambda: priority_probe(
             args.base_url, args.model, api_key, args.timeout, args.temperature))
     summary = summarize(rows)
+    cancel_result = probes.get("cancellation") if isinstance(probes.get("cancellation"), dict) else {}
+    server_stop = verify_server_stop_evidence(cancellation_evidence, cancel_result.get("server_request_id"))
+    cancel_result.update({"server_stop_verified": server_stop["server_stop_verified"],
+                          "server_stop_status": server_stop["status"],
+                          "server_stop_reason": server_stop["reason"],
+                          "server_stop_evidence_sha256": cancellation_evidence_sha256})
+    probes["cancellation"] = cancel_result
     probes["scheduler_priority"] = verify_scheduler_priority_evidence(scheduler_evidence)
+    probes["scheduler_priority"]["evidence_sha256"] = scheduler_evidence_sha256
     quality = quality_gate(summary)
     latency = evaluate_latency_budget(summary, args.warm_p95_latency_budget_seconds)
     matrix = build_evidence_matrix(args.mode, args.repeats, args.artifact_sha256,
@@ -775,7 +997,10 @@ def main():
                              required=(args.mode == "qualification")),
                          "warm_p95_latency_budget_seconds": validate_latency_budget(
                              args.warm_p95_latency_budget_seconds,
-                             required=(args.mode == "qualification"))},
+                             required=(args.mode == "qualification")),
+                         "latency_budget_source": budget_provenance["source"],
+                         "latency_budget_declared_for": budget_provenance["declared_for"],
+                         "latency_budget_config_sha256": budget_provenance["config_sha256"]},
               "resources_before": resources_before, "resources_after": resource_snapshot(),
               "summary": summary,
               "gates": {"quality": quality, "latency": latency,

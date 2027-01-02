@@ -188,7 +188,17 @@ recheck is discovery and container evidence only, not a new inference run.
 Caller-supplied nvidia-smi files are parsed evidence only: gpu discovery,
 container GPU access, single-GPU discovery, and multi-GPU discovery rows from
 caller-supplied files are NOT RUN, never PASS, and a caller-supplied
-multi-GPU file is not live multi-GPU proof.
+multi-GPU file is not live multi-GPU proof. Every non-PASS row carries a
+generic reason_code (for example insufficient_live_devices,
+live_jetson_evidence_absent, caller_supplied_not_live_proof, or
+live_evidence_absent) and the required_evidence that would close it, and
+the matrix reports qualification_status plus the blocker gate list.
+Qualification status is PASS only when every row PASSes. The
+--require gate list option exits nonzero while any named gate is FAIL or
+NOT RUN, so a Jetson or multi-GPU claim cannot pass on single-GPU or
+caller-supplied evidence. Jetson remains NOT RUN while the Jetson host is
+unavailable, with no retry loop, and live multi-GPU remains NOT RUN until
+a multi-GPU host is qualified live.
 
 Jetson gate, all required on the Jetson itself before any PASS claim:
 live architecture and memory model discovery (unified memory recorded as
