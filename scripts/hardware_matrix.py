@@ -3,6 +3,7 @@
 # proves inference, Jetson, spanning placement, or concurrent-agent gates.
 import argparse
 import json
+import os
 import pathlib
 import platform
 import shutil
@@ -79,10 +80,15 @@ def discover_container(image):
                              capture_output=True, text=True, timeout=15)
     if inspect.returncode != 0:
         return None, "NOT RUN", "declared container image is not present locally; this tool never pulls"
-    out = subprocess.run(["docker", "run", "--rm", "--gpus", "all", image,
-                          "nvidia-smi", f"--query-gpu={QUERY}",
-                          "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True, timeout=60)
+    name = f"akho-hw-matrix-{os.getpid()}"
+    try:
+        out = subprocess.run(["docker", "run", "--rm", "--name", name, "--gpus", "all",
+                              "--entrypoint", "nvidia-smi", image,
+                              f"--query-gpu={QUERY}", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True, timeout=15)
+        return None, "FAIL", "container nvidia-smi timed out; check container removed"
     if out.returncode != 0:
         return None, "FAIL", (out.stderr or out.stdout).strip()[:300] or "container nvidia-smi failed"
     return parse_nvidia_smi(out.stdout), "PASS", "container nvidia-smi completed"
@@ -90,7 +96,10 @@ def discover_container(image):
 
 def build_matrix(devices, host_label=None, arch=None, container_devices=None,
                  container_status="NOT RUN", container_reason="container check not run",
-                 discovery_error=None):
+                 discovery_error=None, discovery_source="live-nvidia-smi",
+                 container_source=None):
+    live_discovery = discovery_source == "live-nvidia-smi"
+    live_container = container_source == "live-container-nvidia-smi"
     arch = arch or platform.machine() or "unknown"
     host = host_label or platform.node() or "unknown"
     rows = []
@@ -101,30 +110,40 @@ def build_matrix(devices, host_label=None, arch=None, container_devices=None,
     else:
         bad = identity_status(devices)
         rows.append({"gate": "gpu_discovery",
-                     "status": "FAIL" if bad else "PASS",
+                     "status": "FAIL" if bad else "PASS" if live_discovery else "NOT RUN",
                      "evidence": {"gpu_count": len(devices), "devices": devices,
-                                  "unknown_identity": bad}})
+                                  "source": discovery_source,
+                                  "unknown_identity": bad,
+                                  "note": "live discovery" if live_discovery else
+                                          "caller-supplied discovery is parsed evidence only, not live proof"}})
     container_ok = False
     if container_devices is not None and devices:
         host_uuids = sorted(d["uuid"] for d in devices)
         container_uuids = sorted(d["uuid"] for d in container_devices)
         container_ok = host_uuids == container_uuids and not identity_status(container_devices)
         rows.append({"gate": "container_gpu_access",
-                     "status": "PASS" if container_ok else "FAIL",
+                     "status": "FAIL" if not container_ok else
+                               "PASS" if live_container and live_discovery else "NOT RUN",
                      "evidence": {"gpu_count": len(container_devices),
                                   "uuid_match": host_uuids == container_uuids,
-                                  "reason": container_reason}})
+                                  "source": container_source,
+                                  "reason": container_reason if live_container else
+                                            "caller-supplied container discovery is not live proof"}})
     else:
-        rows.append({"gate": "container_gpu_access", "status": container_status,
+        rows.append({"gate": "container_gpu_access",
+                     "status": container_status if container_status in ("FAIL", "NOT RUN") else "NOT RUN",
                      "evidence": container_reason})
     count = len(devices)
     rows.append({"gate": "single_gpu_discovery",
-                 "status": "PASS" if count >= 1 and not identity_status(devices) else "FAIL",
-                 "evidence": f"{count} GPU device(s) discovered live on this host"})
+                 "status": "FAIL" if count < 1 or identity_status(devices) else
+                           "PASS" if live_discovery else "NOT RUN",
+                 "evidence": f"{count} GPU device(s) discovered live on this host" if live_discovery
+                             else f"{count} GPU device(s) in caller-supplied discovery, not live proof"})
     rows.append({"gate": "multi_gpu_discovery",
-                 "status": "PASS" if count >= 2 and not identity_status(devices) else "NOT RUN",
+                 "status": "PASS" if count >= 2 and not identity_status(devices) and live_discovery else "NOT RUN",
                  "evidence": f"{count} GPU device(s) discovered; at least two on one host are required"
-                             if count < 2 else "discovery only, placement and spanning remain separate gates"})
+                             if count < 2 else "discovery only, placement and spanning remain separate gates"
+                             if live_discovery else "caller-supplied multi-GPU discovery is not live proof"})
     for gate, reason in (
             ("llamarack_device_listing", "requires live LlamaRack hardware API evidence from the deployment"),
             ("inference_streaming_cancellation", "requires a real inference workload on this host"),
@@ -134,6 +153,7 @@ def build_matrix(devices, host_label=None, arch=None, container_devices=None,
             ("jetson_qualification", "requires live discovery and inference on the Jetson itself; discovery elsewhere is not proof")):
         rows.append({"gate": gate, "status": "NOT RUN", "evidence": reason})
     return {"host": host, "arch": arch, "gpu_count": count,
+            "discovery_source": discovery_source, "container_source": container_source,
             "devices": devices, "rows": rows,
             "note": "single-GPU discovery, a mock, or a fixture is not Jetson or multi-GPU proof"}
 
@@ -149,7 +169,7 @@ def render_markdown(matrix):
         evidence = row["evidence"]
         if not isinstance(evidence, str):
             evidence = json.dumps(evidence, sort_keys=True)
-        lines.append(f"| {row['gate']} | {row['status']} | {evidence.replace('|', '/')} |")
+        lines.append(f"| {row['gate']} | {row['status']} | {evidence.replace('|', '/').replace(chr(10), ' ')} |")
     lines.extend(["", matrix["note"] + ".", ""])
     return "\n".join(lines)
 
@@ -175,21 +195,25 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         devices, discovery_error = None, str(error)
     container_devices, container_status, container_reason = None, "NOT RUN", "container check not run"
+    container_source = None
     try:
         if args.container_nvidia_smi_file:
             container_devices = parse_nvidia_smi(
                 pathlib.Path(args.container_nvidia_smi_file).read_text())
-            container_status, container_reason = "PASS", "caller supplied container discovery"
+            container_status, container_reason = "NOT RUN", "caller supplied container discovery"
+            container_source = "caller-supplied-file"
         elif args.container_image:
             container_devices, container_status, container_reason = discover_container(args.container_image)
+            container_source = "live-container-nvidia-smi" if container_devices is not None else None
     except (OSError, ValueError) as error:
         container_status, container_reason = "FAIL", str(error)
     matrix = build_matrix(devices, host_label=args.host_label,
                           container_devices=container_devices,
                           container_status=container_status,
                           container_reason=container_reason,
-                          discovery_error=discovery_error)
-    matrix["discovery_source"] = "caller-supplied-file" if args.nvidia_smi_file else "live-nvidia-smi"
+                          discovery_error=discovery_error,
+                          discovery_source="caller-supplied-file" if args.nvidia_smi_file else "live-nvidia-smi",
+                          container_source=container_source)
     text = render_markdown(matrix) if args.format == "markdown" else json.dumps(matrix, indent=2) + "\n"
     if args.out:
         pathlib.Path(args.out).write_text(text)

@@ -64,6 +64,12 @@ class DocsStatusTest(unittest.TestCase):
             "qualification_evidence false",
             "not be presented as a pure runtime",
             "unattended bounded delegation",
+            "gates.evidence_matrix",
+            "accepted_for_unattended_delegation",
+            "queue jump",
+            "preemption",
+            "85 to 115 percent",
+            "--context-seed",
         ):
             self.assertIn(phrase, baseline)
         report = read("benchmark-report.md")
@@ -90,6 +96,7 @@ class DocsStatusTest(unittest.TestCase):
             "scripts/hardware_matrix.py",
             "fails closed on unknown identity",
             "multi-GPU NOT RUN, Jetson NOT RUN",
+            "caller-supplied multi-GPU file is not live multi-GPU proof",
         ):
             self.assertIn(phrase, deployment)
 

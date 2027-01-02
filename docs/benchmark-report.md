@@ -315,7 +315,19 @@ identity must be labeled --mode exploratory and its report carries
 qualification_evidence false, so it cannot be presented as qualification
 evidence. Every failed row in new reports carries a structured
 failure_class (correctness, format, context, cancellation, timeout,
-resource, or harness) in JSON and CSV, with per-class summary counts. No model download was
+resource, or harness) in JSON and CSV, with per-class summary counts.
+Harness update, 2027-01-02, evidence matrix: reports now carry
+gates.evidence_matrix, acceptance_status, and
+accepted_for_unattended_delegation, and qualification mode alone is not
+acceptance. The varied context probe takes a recorded --context-seed, records
+prompt sha256, and PASS requires provider prompt_tokens within 85 to 115
+percent of target. Latency PASS needs at least 3 consistent warm samples.
+Scheduler priority PASS needs backend queue jump or preemption evidence;
+overlap alone is FAIL. No new live model benchmark was run for this harness
+change either, so long-context acceptance, latency acceptance, and scheduler
+priority for the artifact above remain NOT RUN until a rerun with the seeded
+varied probe, a budget declared before that run, and backend journal
+evidence. No model download was
 needed. If this artifact is ever absent, pull the same GGUF,
 hf.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF tag UD-Q3_K_XL, about
 13.8 GB, and requalify before use.

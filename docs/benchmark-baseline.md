@@ -91,7 +91,12 @@ Evidence required for every qualification run:
   with the reserve for output stated before the run, must retrieve the exact
   marker buried in distinct records, not merely serve the tokens. Repetitive
   single-word filler is not a valid probe. Serving tokens with a wrong answer
-  is FAIL for long-context delegated tasks at that context.
+  is FAIL for long-context delegated tasks at that context. The probe seed is
+  recorded with --context-seed, the prompt sha256 is recorded, needle position
+  and record values vary with the seed, and PASS additionally requires the
+  provider-reported prompt_tokens to be within 85 to 115 percent of the
+  target. Retrieval with missing or out-of-band prompt_tokens is NOT RUN,
+  because retrieval at the target context is not proven.
 - Streaming: first non-empty content delta, content and empty chunk counts,
   malformed event count, and a terminal done marker are recorded. Missing
   terminal marker or malformed events is FAIL.
@@ -111,7 +116,9 @@ Evidence required for every qualification run:
   --warm-p95-latency-budget-seconds, validated as a finite positive number
   before any request, and the report gates observed warm p95 against it as
   PASS or FAIL. Exploratory runs without a budget record latency acceptance
-  as NOT RUN. No universal latency number is hardcoded here.
+  as NOT RUN. No universal latency number is hardcoded here. Latency evidence
+  needs at least 3 warm samples with consistent median, p95 and max; invalid
+  or thin samples never PASS.
 - Failure classification: every failed row carries a structured
   failure_class, one of correctness, format, context, cancellation,
   timeout, resource, or harness, in both the JSON report rows and the CSV
@@ -123,15 +130,26 @@ Evidence required for every qualification run:
   verdict. State every artifact difference next to the comparison.
 
 - Interactive scheduling priority: the endpoint overlap hook does not prove
-  Akho scheduler priority. Scheduler priority is PASS only with backend
-  journal evidence supplied through --scheduler-priority-evidence, carrying
-  backend run and request identity, background and interactive priorities,
-  enqueue, admission and completion order, and the scheduler decision.
-  Without that backend evidence the gate is NOT RUN and the missing fields
-  are named in the report. Incomplete or out-of-order evidence is FAIL.
+  Akho scheduler priority, and backend overlap alone does not either.
+  Scheduler priority is PASS only with backend journal evidence supplied
+  through --scheduler-priority-evidence, carrying distinct backend run and
+  request identity, background and interactive priorities, enqueue, admission
+  and completion order, and the scheduler decision, and showing either a
+  queue jump (background enqueued first, interactive admitted before the
+  queued background) or preemption (background admitted, then preempted for
+  interactive, then resumed after interactive completion). Without that
+  backend evidence the gate is NOT RUN and the missing fields are named in
+  the report. Incomplete, overlap-only, or out-of-order evidence is FAIL.
 
 Acceptance rule: a model is accepted for unattended bounded delegation only
 for kinds meeting every threshold above, and only when streaming,
 cancellation recovery, server-side stop, and error probes all PASS.
 Per-kind quality passes with a failed operational probe are supervised-trial
 evidence only, not acceptance. Overall score alone never accepts a model.
+Every report carries gates.evidence_matrix with PASS, FAIL, or NOT RUN per
+gate (artifact identity, prompt repeats, quality per kind, varied context
+probe, streaming, cancellation recovery, server-side stop, error probes,
+latency budget, scheduler priority) plus acceptance_status and
+accepted_for_unattended_delegation. Qualification mode alone is not
+acceptance: skipped probes, fewer than 3 repeats, missing scheduler evidence,
+or missing server-side stop evidence keep acceptance NOT RUN.

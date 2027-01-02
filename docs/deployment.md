@@ -185,6 +185,10 @@ NOT RUN until their own live evidence exists. Rechecked on ai-pc
 2027-01-02 with this tooling: x86_64, 1 GPU discovered live, container GPU
 access PASS with matching UUID, multi-GPU NOT RUN, Jetson NOT RUN. That
 recheck is discovery and container evidence only, not a new inference run.
+Caller-supplied nvidia-smi files are parsed evidence only: gpu discovery,
+container GPU access, single-GPU discovery, and multi-GPU discovery rows from
+caller-supplied files are NOT RUN, never PASS, and a caller-supplied
+multi-GPU file is not live multi-GPU proof.
 
 Jetson gate, all required on the Jetson itself before any PASS claim:
 live architecture and memory model discovery (unified memory recorded as
