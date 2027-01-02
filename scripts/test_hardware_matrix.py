@@ -80,6 +80,30 @@ class HardwareMatrixTest(unittest.TestCase):
         self.assertEqual(run_cmd[run_cmd.index("--entrypoint") + 1], "nvidia-smi")
         self.assertTrue(any(cmd[:3] == ["docker", "rm", "-f"] for cmd in calls))
 
+
+    def test_blockers_reason_codes_and_require_gate(self):
+        matrix = hm.build_matrix(hm.parse_nvidia_smi(ONE), arch="aarch64")
+        self.assertEqual(matrix["qualification_status"], "NOT RUN")
+        self.assertIn("jetson_qualification", matrix["blockers"])
+        self.assertIn("multi_gpu_discovery", matrix["blockers"])
+        self.assertEqual(row(matrix, "jetson_qualification")["reason_code"],
+                         "live_jetson_evidence_absent")
+        self.assertTrue(row(matrix, "jetson_qualification")["required_evidence"])
+        self.assertEqual(row(matrix, "multi_gpu_discovery")["reason_code"],
+                         "insufficient_live_devices")
+        self.assertIn("Qualification status: NOT RUN", hm.render_markdown(matrix))
+        supplied = hm.build_matrix(hm.parse_nvidia_smi(TWO), arch="x86_64",
+                                   discovery_source="caller-supplied-file")
+        self.assertEqual(row(supplied, "multi_gpu_discovery")["reason_code"],
+                         "caller_supplied_not_live_proof")
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "smi.csv"; path.write_text(ONE)
+            self.assertEqual(hm.main(["--nvidia-smi-file", str(path),
+                                      "--require", "jetson_qualification"]), 1)
+            self.assertEqual(hm.main(["--nvidia-smi-file", str(path),
+                                      "--require", "no_such_gate"]), 2)
+
     def test_invalid_discovery_rejected(self):
         for text in ("", "0, GPU-a, Name\n", ONE + ONE,
                      "0, GPU-a, Name, 1, 8.9, 999, 10\n"):

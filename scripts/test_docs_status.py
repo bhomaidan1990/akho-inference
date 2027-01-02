@@ -70,6 +70,12 @@ class DocsStatusTest(unittest.TestCase):
             "preemption",
             "85 to 115 percent",
             "--context-seed",
+            "--latency-budget-config",
+            "declared_for",
+            "--cancellation-evidence",
+            "tokens_generated_after_stop",
+            "JSONL journal events",
+            "internally consistent",
         ):
             self.assertIn(phrase, baseline)
         report = read("benchmark-report.md")
@@ -97,6 +103,12 @@ class DocsStatusTest(unittest.TestCase):
             "fails closed on unknown identity",
             "multi-GPU NOT RUN, Jetson NOT RUN",
             "caller-supplied multi-GPU file is not live multi-GPU proof",
+            "reason_code",
+            "insufficient_live_devices",
+            "live_jetson_evidence_absent",
+            "qualification_status",
+            "--require",
+            "no retry loop",
         ):
             self.assertIn(phrase, deployment)
 

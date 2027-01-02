@@ -42,6 +42,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
 
+
+class CancelFixtureHandler(BaseHTTPRequestHandler):
+    record = {}
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if not body.get("stream"):
+            data = json.dumps({"choices": [{"message": {"content": "alive"}}],
+                               "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+        CancelFixtureHandler.record = {"request_id": "cancel-fixture-1", "started_at": time.time(),
+                                       "completed_normally": True}
+        self.send_response(200); self.send_header("Content-Type", "text/event-stream")
+        self.send_header("X-Request-Id", "cancel-fixture-1"); self.end_headers()
+        try:
+            for index in range(200):
+                event = {"choices": [{"delta": {"content": f"{index} " + "x" * 8192}}]}
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode()); self.wfile.flush()
+                time.sleep(0.01)
+            self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            CancelFixtureHandler.record.update(
+                {"stopped_at": time.time(), "stop_reason": "client_disconnect",
+                 "tokens_generated_after_stop": 0, "completed_normally": False})
+
 class BenchmarkTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -327,6 +354,96 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(RUN.verify_scheduler_priority_evidence(bad)["status"], "FAIL")
         incomplete = dict(evidence); del incomplete["scheduler_decision"]
         self.assertEqual(RUN.verify_scheduler_priority_evidence(incomplete)["status"], "FAIL")
+
+
+    def test_latency_budget_config_scheduler_journal_and_server_stop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = pathlib.Path(folder) / "budget.json"
+            config.write_text(json.dumps({"warm_p95_latency_budget_seconds": 4.5,
+                                          "declared_for": "example-deployment"}))
+            value, provenance = RUN.resolve_latency_budget(None, str(config), required=True)
+            self.assertEqual(value, 4.5)
+            self.assertEqual(provenance["source"], "config")
+            self.assertEqual(len(provenance["config_sha256"]), 64)
+            RUN.validate_args(argparse.Namespace(
+                base_url=self.base, repeats=3, concurrency=1, max_tokens=32,
+                temperature=0, timeout=10, context_tokens=0, mode="qualification",
+                artifact_sha256="a" * 64, warm_p95_latency_budget_seconds=None,
+                latency_budget_config=str(config)))
+            with self.assertRaises(ValueError):
+                RUN.resolve_latency_budget(9.0, str(config), required=True)
+            with self.assertRaises(ValueError):
+                RUN.load_latency_budget_config(str(pathlib.Path(folder) / "missing.json"))
+            for bad in ({"warm_p95_latency_budget_seconds": True, "declared_for": "x"},
+                        {"warm_p95_latency_budget_seconds": 1},
+                        {"declared_for": "x"},
+                        {"warm_p95_latency_budget_seconds": 1, "declared_for": "x", "extra": 1}):
+                config.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    RUN.load_latency_budget_config(str(config))
+            journal = pathlib.Path(folder) / "journal.jsonl"
+            events = [
+                {"event": "enqueued", "role": "background", "request_id": "bg-1",
+                 "backend_run_id": "run-1", "priority": 1, "at": "2027-01-02T10:00:01+00:00"},
+                {"event": "enqueued", "role": "interactive", "request_id": "ui-1",
+                 "backend_run_id": "run-1", "priority": 10, "at": "2027-01-02T10:00:03+00:00"},
+                {"event": "admitted", "role": "interactive", "request_id": "ui-1",
+                 "backend_run_id": "run-1", "at": "2027-01-02T10:00:04+00:00"},
+                {"event": "completed", "role": "interactive", "request_id": "ui-1",
+                 "backend_run_id": "run-1", "at": "2027-01-02T10:00:05+00:00"},
+                {"event": "admitted", "role": "background", "request_id": "bg-1",
+                 "backend_run_id": "run-1", "at": "2027-01-02T10:00:06+00:00"},
+                {"event": "completed", "role": "background", "request_id": "bg-1",
+                 "backend_run_id": "run-1", "at": "2027-01-02T10:00:09+00:00"},
+                {"event": "scheduler_decision", "backend_run_id": "run-1",
+                 "decision": "interactive admitted ahead of queued background"},
+            ]
+            journal.write_text("\n".join(json.dumps(e) for e in events))
+            evidence, sha256 = RUN.load_scheduler_evidence(str(journal))
+            self.assertEqual(len(sha256), 64)
+            verified = RUN.verify_scheduler_priority_evidence(evidence)
+            self.assertEqual((verified["status"], verified["pattern"]), ("PASS", "queue_jump"))
+            conflict = events + [dict(events[0], at="2027-01-02T10:00:02+00:00")]
+            with self.assertRaises(ValueError):
+                RUN.derive_scheduler_evidence(conflict)
+            with self.assertRaises(ValueError):
+                RUN.derive_scheduler_evidence([{"event": "enqueued", "role": "background",
+                                                "request_id": "bg-1", "at": "2027-01-02T10:00:01"}])
+        stop = {"request_id": "req-1", "started_at": 1.0, "stopped_at": 2.0,
+                "stop_reason": "client_disconnect", "tokens_generated_after_stop": 0,
+                "completed_normally": False}
+        self.assertEqual(RUN.verify_server_stop_evidence(stop, "req-1")["status"], "PASS")
+        self.assertEqual(RUN.verify_server_stop_evidence(stop, "other")["status"], "FAIL")
+        self.assertEqual(RUN.verify_server_stop_evidence(dict(stop, tokens_generated_after_stop=3), "req-1")["status"], "FAIL")
+        self.assertEqual(RUN.verify_server_stop_evidence(dict(stop, completed_normally=True), "req-1")["status"], "FAIL")
+        self.assertEqual(RUN.verify_server_stop_evidence(stop, None)["status"], "NOT RUN")
+        self.assertEqual(RUN.verify_server_stop_evidence(None, "req-1")["status"], "NOT RUN")
+        inconsistent = {"overall": {"success_rate": 1.0, "passed": 5, "total": 5},
+                        "by_kind": {"classification": {"success_rate": 1.0, "passed": 1, "total": 5,
+                                                       "failure_classes": {}}}}
+        self.assertEqual(RUN.quality_gate(inconsistent)["status"], "FAIL")
+        with self.assertRaises(ValueError):
+            RUN.quality_gate(inconsistent, threshold=True)
+
+    def test_cancellation_server_stop_local_fixture(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), CancelFixtureHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}/v1"
+            cancel = RUN.cancel_probe(base, "fixture-model", "test-key", timeout=10)
+            self.assertTrue(cancel["ok"])
+            self.assertEqual(cancel["server_request_id"], "cancel-fixture-1")
+            self.assertEqual(cancel["server_stop_status"], "NOT RUN")
+            deadline = time.time() + 5
+            while "stopped_at" not in CancelFixtureHandler.record and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertIn("stopped_at", CancelFixtureHandler.record)
+            verified = RUN.verify_server_stop_evidence(
+                dict(CancelFixtureHandler.record), cancel["server_request_id"])
+            self.assertEqual(verified["status"], "PASS")
+            self.assertTrue(verified["server_stop_verified"])
+        finally:
+            server.shutdown(); server.server_close()
 
     def test_failure_classification(self):
         self.assertEqual(RUN.classify_failure({"kind": "classification"}),
