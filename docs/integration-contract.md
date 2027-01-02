@@ -35,6 +35,38 @@ carries secret references only.
   normalize to provider unavailable, auth failed, model not found, context
   exceeded, timeout, or cancelled, preserving the upstream status code.
 
+## Instance identity
+
+Placeholder aliases are not model identity. An Instance slug and display
+name are derived from live metadata only, never from a machine, provider,
+or fleet position: model file and name, architecture and parameter size
+from GGUF metadata, quantization, configured context, parallel slots, and
+the discovered device set. The slug shape is
+`<model>-ctx<context>-p<parallel>-<devices>-r<replica>`, for example a
+model slug ending in `-ctx32768-p1-cuda0-r1`. The display name carries the
+same facts in readable form, including replica number. Architecture and
+parameter size are prepended or appended when the model name does not
+already carry them, and quantization is appended when absent, so the rule
+stays generic across models and providers.
+
+Duplicate Instances of one model with identical context, parallel, and
+devices differ only by replica ordinal. Existing meaningful replica
+numbers are never renumbered, and a new duplicate takes the next unused
+ordinal above the current maximum for that base slug, so a deleted
+replica number is not reused while a sibling remains. The stable identity
+for backend and frontend records is endpoint plus the LlamaRack Instance
+UUID, which a rename preserves. The slug is the exact public model ID for
+inference and swarm selection, and the display name is presentation only.
+Backend and frontend must key workers, affinity, and history by endpoint
+plus Instance UUID, show display name plus slug, and treat a slug change
+as a rename of the same Instance, not as a new model. No stored model
+name is published before live discovery, and a disconnected endpoint
+publishes no placeholder models.
+
+`scripts/model_identity.py plan` prints this identity mapping from live
+management metadata without loading a model. Migration, verification, and
+rollback are in docs/operations.md.
+
 ## MCP registration
 
 - Server name: local-swarm-mcp. Type: streamable-http. URL:

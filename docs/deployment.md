@@ -142,8 +142,9 @@ responding, all containers auto-restarted.
   stop UNLOADED with VRAM back to 7 MiB, autoload reload reloaded in 1.263s,
   shared request shared in 0.030s, context probe 3513 prompt tokens PASS,
   idle unload at 300 to 330 seconds PASS with VRAM back to 7 MiB.
-- NOT RUN: resource-pressure eviction and active inference under pressure.
-  Those belong to Stage 2 lifecycle hardening, not the Stage 1 gate.
+- NOT RUN at that date: resource-pressure eviction and active inference
+  under pressure. Superseded: genuine upstream eviction PASS on
+  2026-12-31, see docs/operations.md. That dated NOT RUN is history.
 - Cleanup PASS: qualification container and network removed, Akho gateway
   200, Ollama responding with no loaded model, GPU baseline 7 MiB used.
 
@@ -159,3 +160,30 @@ Gate summary rerun:
 Stage 1 completion gate is met. The earlier PTX failure was a host driver
 incompatibility, resolved by the driver update. No custom image rebuild or
 LlamaRack wrap was needed.
+
+## Hardware qualification matrix, current status 2027-01-01
+
+Current PASS and NOT RUN rows are separated. A single-GPU result, a mock,
+or a dry run is not Jetson or multi-GPU proof. Unknown, stale, or
+mismatched device identity fails closed.
+
+| Host | Arch, GPUs discovered live | Driver, container GPU access | Device listing, inference, streaming, cancellation | Unload and reload, per-device VRAM | Concurrent agents, spanning placement, cleanup | Result |
+|---|---|---|---|---|---|---|
+| Alienware | x86_64, 1 GPU, GTX 1070 Max-Q 8192 MiB, rechecked 2027-01-01 | 580.196.11, CUDA container PASS | CUDA0 listing PASS, inference PASS, streaming PASS, cancellation PASS | Unload and reload PASS, llama-server 908 MiB, total 917 MiB in qualification | Concurrent agents on one GPU PASS in GPU scheduling proof, spanning NOT RUN (single GPU), cleanup PASS to 7 MiB baseline | PASS, single-GPU only |
+| ai-pc | x86_64, 1 GPU, RTX 4000 Ada 20475 MiB, 78 MiB used before the 2027-01-01 qualification run | 550.163.01, CUDA container PASS | CUDA0 listing PASS, inference PASS, streaming PASS, cancellation PASS with server-side stop log evidence, Qwen3-Coder-30B-A3B UD-Q3_K_XL at ctx 32768, see docs/benchmark-report.md | Unload and reload PASS, VRAM peak 16479 MiB of 20475 MiB, cleanup back to 78 MiB baseline, Instance left UNLOADED with autoload on | Concurrent agents NOT RUN in this run, spanning NOT RUN (single GPU), cleanup PASS | PASS, single-GPU only |
+| Jetson Thor, jetson-gym-cell | NOT RUN, one bounded TCP check through the Tailscale proxy timed out on 2027-01-01, no retry loop | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
+| Live multi-GPU host | NOT RUN, no multi-GPU host available in this run | NOT RUN | NOT RUN | NOT RUN | NOT RUN, mock per-device scheduling tests are not live proof | NOT RUN |
+
+Jetson gate, all required on the Jetson itself before any PASS claim:
+live architecture and memory model discovery (unified memory recorded as
+discovered, not assumed to behave like discrete VRAM), driver and container
+runtime, container GPU access, LlamaRack device listing, a real inference
+workload, streaming, cancellation, unload and reload, memory evidence,
+concurrent agents, and cleanup restoring the exact initial state.
+
+Multi-GPU gate, all required on one host with at least two GPUs discovered
+live: per-device identity and VRAM evidence, placement on each device,
+capacity on every target device for spanning requests, per-device queue
+isolation so a blocked queue on one GPU does not block another, concurrent
+agents across devices, spanning placement evidence, and cleanup restoring
+exact initial states on every device.

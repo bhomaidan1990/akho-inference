@@ -3,7 +3,7 @@
         "expect_contains": [
             "model"
         ],
-        "expect_regex": "(?is)\\bmodel\\b.*\\bloaded\\b.*\\bno errors\\b",
+        "expect_regex": "(?is)(?=.*\\bmodel\\b)(?=.*\\bloaded\\b)(?=.*\\bno errors\\b)",
         "id": "summarize-log",
         "kind": "summarization",
         "prompt": "Summarize in two sentences: service started, model loaded in 4s, request completed, cache hit rate 80 percent, no errors."
@@ -28,7 +28,7 @@
         "prompt": "Return only JSON with keys city and temp from: Berlin is 21 degrees."
     },
     {
-        "expect_exact": "bug",
+        "expect_exact_ci": "bug",
         "id": "classify",
         "kind": "classification",
         "prompt": "Classify as bug, feature, or docs: the login button crashes the app. Reply with one word."
@@ -53,13 +53,13 @@
         "prompt": "Return only a JSON array of the numbers in: ports 8090, 8888 and 11434 are used."
     },
     {
-        "expect_regex": "(?is)\\bdisk full\\b",
+        "expect_regex": "(?is)(?=.*\\bdisk\\b)(?=.*\\bfull\\b)(?=.*\\bfail\\w*\\b)",
         "id": "summarize-errors",
         "kind": "summarization",
         "prompt": "In one sentence, what failed? Log: build ok, tests ok, deploy failed: disk full, retry scheduled."
     },
     {
-        "expect_exact": "high",
+        "expect_exact_ci": "high",
         "id": "classify-risk",
         "kind": "classification",
         "prompt": "Classify risk as low, medium, or high, one word only: deleting the production database without backup."

@@ -4,5 +4,5 @@
 backends:
   - name: llamarack-local
     base_url: http://llamarack:8000/v1
-    model: REPLACE_WITH_EXACT_LLAMARACK_INSTANCE_SLUG
+    model: REPLACE_WITH_EXACT_MEANINGFUL_LLAMARACK_INSTANCE_SLUG
 store_path: /data/scratch.db

@@ -4,7 +4,7 @@
 # streaming TTFT, wall-clock token rates from provider usage, context,
 # cancellation, errors, concurrency queueing, an interactive overlap hook,
 # correctness, repeats with statistics, and host resources when available.
-import argparse, concurrent.futures, csv, ipaddress, json, math, os, pathlib, re, statistics
+import argparse, concurrent.futures, csv, hashlib, ipaddress, json, math, os, pathlib, re, statistics
 import subprocess, threading, time, urllib.error, urllib.parse, urllib.request
 
 def validate_base_url(base_url):
@@ -22,6 +22,49 @@ def validate_base_url(base_url):
         raise ValueError("base URL host must be loopback, private, or link-local; API keys are never sent to public hosts")
     return base_url.rstrip("/")
 
+def file_sha256(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+def validate_artifact_sha256(value, required=False):
+    if value is None:
+        if required:
+            raise ValueError("--artifact-sha256 is required for qualification runs; "
+                             "use --mode exploratory for runs without artifact identity")
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("artifact sha256 must be 64 lowercase hex characters")
+    return value
+
+FAILURE_CLASSES = ("correctness", "format", "context", "cancellation",
+                   "timeout", "resource", "harness")
+
+def classify_failure(case=None, error=None):
+    kind = case.get("kind", "") if isinstance(case, dict) else str(case or "")
+    if error is not None:
+        text = str(error).lower()
+        code = getattr(error, "code", None)
+        if isinstance(error, (TimeoutError,)) or "timed out" in text or "timeout" in text or code in (408, 504):
+            return "timeout"
+        if "cancel" in text or type(error).__name__ == "CancelledError":
+            return "cancellation"
+        if code == 413 or "context length" in text or "context window" in text or "too many tokens" in text or "prompt is too long" in text:
+            return "context"
+        if code in (429, 503, 507) or "out of memory" in text or "cuda" in text and "memory" in text or "resource" in text and "exhaust" in text:
+            return "resource"
+        if isinstance(error, (ValueError, json.JSONDecodeError)) or "malformed" in text or "no string message content" in text:
+            return "format"
+        return "harness"
+    if isinstance(case, dict) and (case.get("expect_json_keys") or case.get("expect_json_values")
+                                   or case.get("expect_json_array") is not None):
+        return "format"
+    if kind in ("formatting", "structured-extraction", "structured", "format"):
+        return "format"
+    if kind in ("context", "long-context"):
+        return "context"
+    if kind in ("cancellation", "cancel"):
+        return "cancellation"
+    return "correctness"
+
 def validate_args(args):
     ranges = (("repeats", args.repeats, 1, 100), ("concurrency", args.concurrency, 1, 32),
               ("max_tokens", args.max_tokens, 1, 32768), ("temperature", args.temperature, 0, 2),
@@ -31,6 +74,11 @@ def validate_args(args):
             raise ValueError(f"{name} must be between {low} and {high}")
     if args.context_tokens != 0 and not 128 <= args.context_tokens <= 1048576:
         raise ValueError("context_tokens must be 0 or between 128 and 1048576")
+    mode = getattr(args, "mode", "qualification")
+    if mode not in ("qualification", "exploratory"):
+        raise ValueError("mode must be qualification or exploratory")
+    validate_artifact_sha256(getattr(args, "artifact_sha256", None),
+                             required=(mode == "qualification"))
     validate_base_url(args.base_url)
 
 def payload(model, prompt, stream, max_tokens, temperature):
@@ -120,7 +168,7 @@ def stream_probe(base_url, model, api_key, prompt, timeout=180, max_tokens=1024,
                 ttft = time.perf_counter() - start
     seconds = time.perf_counter() - start
     ok = done and ttft is not None and chars > 0 and error_events == 0 and malformed_events == 0
-    return {"ok": ok, "ttft_seconds": round(ttft, 3) if ttft is not None else None,
+    return {"ok": ok, "failure_class": None if ok else "format", "ttft_seconds": round(ttft, 3) if ttft is not None else None,
             "ttft_definition": "first non-empty content delta, excluding headers, role and empty chunks",
             "total_seconds": round(seconds, 3), "chunks": content_chunks,
             "content_chunks": content_chunks, "empty_chunks": empty_chunks, "events": events,
@@ -155,7 +203,7 @@ def cancel_probe(base_url, model, api_key, timeout=180, temperature=0):
     recovery = call(base_url, model, api_key, "Reply exactly: alive", timeout, 32, temperature)
     recovery_ok = recovery["text"].strip().lower() == "alive"
     ok = content_chunks >= 3 and stream_closed and recovery_ok
-    return {"ok": ok, "content_chunks_before_cancel": content_chunks,
+    return {"ok": ok, "failure_class": None if ok else "cancellation", "content_chunks_before_cancel": content_chunks,
             "chunks_before_cancel": content_chunks, "empty_chunks_before_cancel": empty_chunks,
             "first_content_seconds": round(first_content - start, 3) if first_content else None,
             "cancel_requested_after_seconds": round(cancel_requested - start, 3),
@@ -172,8 +220,9 @@ def context_probe(base_url, model, api_key, target_tokens, timeout=180, temperat
     filler = " ".join(["context"] * max(1, target_tokens - 32))
     prompt = filler + "\nIgnore the filler. Reply exactly: context-ready"
     result = call(base_url, model, api_key, prompt, timeout, 32, temperature)
+    ok = result["text"].strip().lower() == "context-ready"
     return {"target_tokens": target_tokens, "seconds": result["seconds"], "usage": result["usage"],
-            "ok": result["text"].strip().lower() == "context-ready",
+            "ok": ok, "failure_class": None if ok else "context",
             **{k: v for k, v in result.items() if k.endswith("_wall")}}
 
 def expected_error_ok(name, status):
@@ -192,7 +241,8 @@ def error_probe(base_url, model, api_key, timeout=180):
                             "note": "only the expected client-error class passes; 3xx and 5xx fail"}
         except Exception as error:
             probes[name] = {"error_expected": True, "error": str(error)[:200], "ok": False}
-    return {"ok": all(probe["ok"] for probe in probes.values()), **probes}
+    ok = all(probe["ok"] for probe in probes.values())
+    return {"ok": ok, "failure_class": None if ok else "harness", **probes}
 
 def concurrency_probe(base_url, model, api_key, cases, parallel, timeout=180, max_tokens=1024, temperature=0):
     if not cases or not 1 <= parallel <= 32:
@@ -203,11 +253,14 @@ def concurrency_probe(base_url, model, api_key, cases, parallel, timeout=180, ma
         barrier.wait(timeout=10); started = time.perf_counter()
         try:
             result = call(base_url, model, api_key, case["prompt"], timeout, max_tokens, temperature)
+            ok = check(case, result["text"])
             return {"case": case["id"], "start_offset_seconds": round(started - origin, 3),
-                    "seconds": result["seconds"], "ok": check(case, result["text"])}
+                    "seconds": result["seconds"], "ok": ok,
+                    "failure_class": None if ok else classify_failure(case)}
         except Exception as error:
             return {"case": case["id"], "start_offset_seconds": round(started - origin, 3),
                     "seconds": round(time.perf_counter() - started, 3), "ok": False,
+                    "failure_class": classify_failure(case, error),
                     "error": str(error)[:200]}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected)) as pool:
         rows = list(pool.map(one, selected))
@@ -300,6 +353,8 @@ def check(case, text):
         return False
     if case.get("expect_exact") is not None and stripped != case["expect_exact"]:
         return False
+    if case.get("expect_exact_ci") is not None and stripped.lower() != case["expect_exact_ci"].lower():
+        return False
     for needle in case.get("expect_contains", []):
         pattern = r"(?<![A-Za-z0-9])" + re.escape(needle) + r"(?![A-Za-z0-9])"
         if not re.search(pattern, text, re.I):
@@ -342,7 +397,13 @@ def summarize(rows):
     def group(selected):
         ok = [row for row in selected if row.get("ok")]
         failed = [row for row in selected if not row.get("ok")]
+        classes = {}
+        for row in failed:
+            name = row.get("failure_class") or classify_failure(
+                {"kind": row.get("kind", "")}, row.get("error"))
+            classes[name] = classes.get(name, 0) + 1
         return {"passed": len(ok), "failed": len(failed), "total": len(selected),
+                "failure_classes": classes,
                 "success_rate": round(len(ok) / len(selected), 3) if selected else None,
                 "seconds": stats([row.get("seconds") for row in selected]),
                 "passed_seconds": stats([row.get("seconds") for row in ok]),
@@ -362,7 +423,7 @@ def summarize(rows):
             "by_kind": {kind: group([row for row in rows if row["kind"] == kind]) for kind in kinds}}
 
 def write_csv(path, rows):
-    fields = ["case", "kind", "phase", "repeat", "ok", "seconds", "prompt_tokens", "completion_tokens",
+    fields = ["case", "kind", "phase", "repeat", "ok", "failure_class", "seconds", "prompt_tokens", "completion_tokens",
               "prompt_tokens_per_second_wall", "decode_tokens_per_second_wall", "output_chars", "error"]
     with pathlib.Path(path).open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader()
@@ -374,7 +435,12 @@ def guarded(name, fn):
     try:
         return fn()
     except Exception as error:
-        return {"ok": False, "error": str(error)[:300]}
+        failure_class = classify_failure(error=error)
+        if failure_class == "harness":
+            failure_class = {"context": "context", "cancellation": "cancellation",
+                             "streaming": "format"}.get(name, "harness")
+        return {"ok": False, "failure_class": failure_class,
+                "error": str(error)[:300]}
 
 def main():
     p = argparse.ArgumentParser()
@@ -386,6 +452,9 @@ def main():
     p.add_argument("--timeout", type=float, default=180); p.add_argument("--context-tokens", type=int, default=3500)
     p.add_argument("--cold-first", action="store_true", help="label first case cold, caller unloads model first")
     p.add_argument("--skip-probes", action="store_true")
+    p.add_argument("--artifact-sha256", help="sha256 of the exact model artifact under test, required for qualification")
+    p.add_argument("--mode", choices=("qualification", "exploratory"), default="qualification",
+                   help="qualification requires --artifact-sha256; exploratory output is not qualification evidence")
     args = p.parse_args(); validate_args(args)
     api_key = os.environ.get("BENCHMARK_API_KEY", "")
     cases = json.loads(pathlib.Path(args.prompts).read_text())
@@ -401,13 +470,16 @@ def main():
             try:
                 result = call(args.base_url, args.model, api_key, case["prompt"],
                               args.timeout, args.max_tokens, args.temperature)
+                ok = check(case, result["text"])
                 rows.append({"case": case["id"], "kind": case["kind"], "phase": phase, "repeat": repeat,
-                             "ok": check(case, result["text"]), "seconds": result["seconds"],
+                             "ok": ok, "failure_class": None if ok else classify_failure(case),
+                             "seconds": result["seconds"],
                              "usage": result["usage"], "output_chars": len(result["text"]),
                              **{k: v for k, v in result.items() if k.endswith("_wall")}})
             except Exception as error:
                 rows.append({"case": case["id"], "kind": case["kind"], "phase": phase, "repeat": repeat,
-                             "ok": False, "seconds": round(time.perf_counter() - started, 3),
+                             "ok": False, "failure_class": classify_failure(case, error),
+                             "seconds": round(time.perf_counter() - started, 3),
                              "error": str(error)[:300]})
     probes = {}
     if not args.skip_probes:
@@ -425,17 +497,23 @@ def main():
         probes["interactive_priority_hook"] = guarded("priority", lambda: priority_probe(
             args.base_url, args.model, api_key, args.timeout, args.temperature))
     report = {"label": args.label, "model": args.model, "base_url": args.base_url,
-              "config": {"repeats": args.repeats, "concurrency": args.concurrency,
+              "mode": args.mode,
+              "qualification_evidence": args.mode == "qualification",
+              "config": {"mode": args.mode,"repeats": args.repeats, "concurrency": args.concurrency,
                          "max_tokens": args.max_tokens, "temperature": args.temperature,
                          "timeout_seconds": args.timeout, "context_tokens": args.context_tokens,
-                         "cold_first": args.cold_first, "prompts": args.prompts},
+                         "cold_first": args.cold_first, "prompts": args.prompts,
+                         "prompts_sha256": file_sha256(args.prompts),
+                         "artifact_sha256": validate_artifact_sha256(
+                             args.artifact_sha256,
+                             required=(args.mode == "qualification"))},
               "resources_before": resources_before, "resources_after": resource_snapshot(),
               "summary": summarize(rows), "probes": probes, "rows": rows}
     pathlib.Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
     if args.csv_out:
         write_csv(args.csv_out, rows)
     overall = report["summary"]["overall"]
-    print(f"{args.label}: {overall['passed']}/{overall['total']} passed "
+    print(f"{args.label} [{args.mode}]: {overall['passed']}/{overall['total']} passed "
           f"warm median {report['summary']['warm']['seconds'].get('median')}s wrote {args.out}")
 
 if __name__ == "__main__":

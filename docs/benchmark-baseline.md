@@ -46,3 +46,81 @@ than the Ollama baseline on the fixed prompt set. Superseded as current
 policy on 2027-01-01: LlamaRack is the default route, Ollama is legacy
 explicit only with no fallback commitment, and cloud providers are
 preserved either way.
+
+## Model quality acceptance criteria, current gate 2027-01-01
+
+These criteria are the current acceptance gate for bounded delegated tasks.
+They are generic: no model, machine, or provider name is a product default,
+and acceptance applies only to the exact artifact, runtime, context,
+concurrency, and task kinds tested. Any change to artifact identity,
+quantization, chat template, runtime version, configured context, or prompt
+set version requires requalification. The expanded strict benchmark result
+in docs/benchmark-report.md is classified against this gate there.
+
+Evidence required for every qualification run:
+
+- Artifact identity: artifact name and hash, quantization, trained and
+  configured context, runtime name and version or image digest, generation
+  parameters, host and GPU discovered live, and cold or warm state. Missing
+  or mismatched identity makes the run invalid evidence, result NOT RUN.
+  The harness enforces this: qualification is the default mode and
+  --artifact-sha256 is mandatory there, validated as 64 lowercase hex
+  characters before any benchmark request runs. Runs without artifact
+  identity must use --mode exploratory; their reports are labeled
+  exploratory with qualification_evidence false and are not qualification
+  evidence.
+- Prompt set: versioned prompt set with hashes, checkable expected answers,
+  no secrets or private workspace content, at least 3 repeats per prompt at
+  recorded generation parameters. Fewer repeats is NOT RUN, not a pass.
+- Correctness: overall correctness at least 80 percent and per-kind
+  correctness at least 80 percent for every kind claimed. A kind below
+  80 percent is rejected for that kind, a zero per-kind result is never
+  hidden by the overall score, and unclaimed kinds are not accepted.
+- Structured output: for structured kinds, every response must be
+  schema-valid (exact keys and typed values where the schema requires them)
+  and correctness must meet the per-kind threshold. A separate validity
+  rate must be recorded; correctness alone does not prove validity rate.
+- Exact instruction adherence: exact-text, exact-format, and fixed-label
+  prompts must pass every repeat. One deviation rejects that prompt kind
+  until requalified.
+- Repeatability: a prompt is repeatable only when every repeat passes
+  correctness and format checks. Report repeatable prompts per kind; a
+  kind with any non-repeatable prompt cannot be claimed above its measured
+  per-kind rate.
+- Context probe: a probe near the configured context, with the reserve for
+  output stated before the run, must return a correct answer, not merely
+  serve the tokens. Serving tokens with a wrong answer is FAIL for
+  long-context delegated tasks at that context.
+- Streaming: first non-empty content delta, content and empty chunk counts,
+  malformed event count, and a terminal done marker are recorded. Missing
+  terminal marker or malformed events is FAIL.
+- Cancellation: client cancellation, recovery correctness on the next
+  request, and server-side stop are three separate results. Recovery with a
+  wrong answer is FAIL; server-side stop without direct evidence is
+  NOT RUN. Both must PASS for unattended delegation.
+- Error probes: bad model and bad auth must return the expected client
+  error class, redirects must not be followed with credentials, and a 3xx
+  or 5xx answer to an error probe is FAIL.
+- Latency and resources: cold load, warm median, p95 and maximum latency,
+  time to first content, token rates from provider counters where available
+  (wall-clock rates labeled estimates), and RAM and per-device VRAM before,
+  during, and after are recorded, with no out-of-memory event. Latency
+  acceptance additionally requires a budget declared before the run for
+  that deployment; without a predeclared budget, latency acceptance is
+  NOT RUN even when the numbers are recorded. No universal latency number
+  is hardcoded here.
+- Failure classification: every failed row carries a structured
+  failure_class, one of correctness, format, context, cancellation,
+  timeout, resource, or harness, in both the JSON report rows and the CSV
+  export, with per-class counts in the summary. Passed rows carry a null
+  failure_class. An unclassified failure makes the evidence incomplete,
+  result FAIL for gate completeness.
+- Artifact comparison: different artifacts, for example instruct versus
+  thinking variants of one family, must not be presented as a pure runtime
+  verdict. State every artifact difference next to the comparison.
+
+Acceptance rule: a model is accepted for unattended bounded delegation only
+for kinds meeting every threshold above, and only when streaming,
+cancellation recovery, server-side stop, and error probes all PASS.
+Per-kind quality passes with a failed operational probe are supervised-trial
+evidence only, not acceptance. Overall score alone never accepts a model.
