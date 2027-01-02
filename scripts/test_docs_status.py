@@ -55,6 +55,9 @@ class DocsStatusTest(unittest.TestCase):
             "Cancellation",
             "Error probes",
             "predeclared budget",
+            "varied-content needle",
+            "--warm-p95-latency-budget-seconds",
+            "--scheduler-priority-evidence",
             "Failure classification",
             "failure_class",
             "--mode exploratory",
@@ -84,6 +87,9 @@ class DocsStatusTest(unittest.TestCase):
             "unified memory recorded as",
             "at least two GPUs discovered",
             "PASS, single-GPU only",
+            "scripts/hardware_matrix.py",
+            "fails closed on unknown identity",
+            "multi-GPU NOT RUN, Jetson NOT RUN",
         ):
             self.assertIn(phrase, deployment)
 

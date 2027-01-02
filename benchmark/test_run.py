@@ -1,4 +1,4 @@
-import argparse, csv, hashlib, importlib.util, json, os, pathlib, sys, tempfile, threading, time, unittest, urllib.error
+import argparse, csv, hashlib, importlib.util, json, os, pathlib, re, sys, tempfile, threading, time, unittest, urllib.error
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,7 +22,8 @@ class Handler(BaseHTTPRequestHandler):
         if body["model"] == "no-such-model-benchmark":
             self.send_response(404); self.end_headers(); return
         prompt = body["messages"][0]["content"]
-        text = "context-ready" if "context-ready" in prompt else "alive" if "alive" in prompt else "interactive" if "interactive" in prompt else "bug"
+        needle = re.search(r"special marker code (needle-[0-9a-f]+)", prompt)
+        text = needle.group(1) if needle else "alive" if "alive" in prompt else "interactive" if "interactive" in prompt else "bug"
         if body.get("stream"):
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             self.wfile.write(b'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n')
@@ -63,7 +64,8 @@ class BenchmarkTest(unittest.TestCase):
                 RUN.validate_base_url(url)
         base = dict(base_url=self.base, repeats=1, concurrency=1, max_tokens=32,
                     temperature=0, timeout=10, context_tokens=0,
-                    mode="qualification", artifact_sha256="a" * 64)
+                    mode="qualification", artifact_sha256="a" * 64,
+                    warm_p95_latency_budget_seconds=5.0)
         RUN.validate_args(argparse.Namespace(**base))
         for field, value in (("repeats", 0), ("concurrency", 33), ("max_tokens", 0),
                              ("temperature", 3), ("timeout", 0), ("context_tokens", 10)):
@@ -134,7 +136,7 @@ class BenchmarkTest(unittest.TestCase):
         cancel = RUN.cancel_probe(self.base, "mock-model", "test-key")
         self.assertTrue(cancel["ok"]); self.assertTrue(cancel["client_stream_closed"])
         self.assertFalse(cancel["server_stop_verified"]); self.assertGreaterEqual(cancel["content_chunks_before_cancel"], 3)
-        self.assertTrue(RUN.context_probe(self.base, "mock-model", "test-key", 100)["ok"])
+        self.assertTrue(RUN.context_probe(self.base, "mock-model", "test-key", 500)["ok"])
         errors = RUN.error_probe(self.base, "mock-model", "test-key")
         self.assertTrue(errors["ok"])
         self.assertFalse(RUN.expected_error_ok("bad_model", 500))
@@ -178,7 +180,8 @@ class BenchmarkTest(unittest.TestCase):
 
     def test_qualification_requires_artifact_before_requests(self):
         base = dict(base_url=self.base, repeats=1, concurrency=1, max_tokens=32,
-                    temperature=0, timeout=10, context_tokens=0)
+                    temperature=0, timeout=10, context_tokens=0,
+                    warm_p95_latency_budget_seconds=5.0)
         for mode, artifact in (("qualification", None),
                                ("qualification", "xyz"),
                                ("qualification", "A" * 64)):
@@ -213,13 +216,86 @@ class BenchmarkTest(unittest.TestCase):
             self.assertFalse(report["qualification_evidence"])
             self.assertIsNone(report["config"]["artifact_sha256"])
             self.assertIsNone(report["rows"][0]["failure_class"])
-            with mock.patch.object(sys, "argv", argv + ["--artifact-sha256", "b" * 64]), \
+            with mock.patch.object(sys, "argv", argv + ["--artifact-sha256", "b" * 64,
+                    "--warm-p95-latency-budget-seconds", "5"]), \
                     mock.patch.dict(os.environ, {"BENCHMARK_API_KEY": "test-key"}):
                 RUN.main()
             report = json.loads(out.read_text())
             self.assertEqual(report["mode"], "qualification")
             self.assertTrue(report["qualification_evidence"])
             self.assertEqual(report["config"]["artifact_sha256"], "b" * 64)
+            self.assertEqual(report["config"]["warm_p95_latency_budget_seconds"], 5.0)
+            self.assertEqual(report["gates"]["latency"]["status"], "PASS")
+            self.assertEqual(report["gates"]["scheduler_priority"]["status"], "NOT RUN")
+            self.assertFalse(report["gates"]["scheduler_priority"]["proves_scheduler_priority"])
+
+    def test_varied_context_probe_generation(self):
+        prompt, needle, meta = RUN.context_prompt(4000)
+        prompt2, needle2, _ = RUN.context_prompt(4000)
+        self.assertEqual((prompt, needle), (prompt2, needle2))
+        self.assertIn(needle, prompt)
+        self.assertEqual(meta["probe_kind"], "varied-content-needle")
+        self.assertGreater(meta["unique_record_ratio"], 0.95)
+        self.assertGreater(meta["prompt_words"], 3900)
+        self.assertLess(meta["prompt_words"], 4100)
+        words = prompt.split()
+        self.assertLess(words.count("context"), 5)
+        self.assertLess(max(words.count(w) for w in set(words)) / len(words), 0.08)
+        result = RUN.context_probe(self.base, "mock-model", "test-key", 500)
+        self.assertTrue(result["ok"]); self.assertEqual(result["status"], "PASS")
+        with self.assertRaises(ValueError):
+            RUN.context_prompt(10)
+
+    def test_latency_budget_fail_closed_and_gate(self):
+        base = dict(base_url=self.base, repeats=1, concurrency=1, max_tokens=32,
+                    temperature=0, timeout=10, context_tokens=0,
+                    mode="qualification", artifact_sha256="a" * 64)
+        with self.assertRaises(ValueError):
+            RUN.validate_args(argparse.Namespace(**base))
+        for bad in (0, -1, float("inf"), "5", True):
+            with self.assertRaises(ValueError):
+                RUN.validate_latency_budget(bad, required=True)
+        RUN.validate_args(argparse.Namespace(
+            **{**base, "mode": "exploratory", "artifact_sha256": None}))
+        summary = {"warm": {"seconds": {"p95": 2.0, "median": 1.0, "max": 3.0}}}
+        self.assertEqual(RUN.evaluate_latency_budget(summary, 2.0)["status"], "PASS")
+        failed = RUN.evaluate_latency_budget(summary, 1.0)
+        self.assertEqual((failed["status"], failed["failure_class"]), ("FAIL", "timeout"))
+        self.assertEqual(RUN.evaluate_latency_budget(summary, None)["status"], "NOT RUN")
+        self.assertEqual(RUN.evaluate_latency_budget({"warm": {"seconds": {}}}, 2.0)["status"], "NOT RUN")
+
+    def test_quality_gate_per_kind_and_scheduler_evidence(self):
+        rows = []
+        for kind, ok, failure in (("classification", False, "correctness"),
+                                  ("structured-extraction", True, None),
+                                  ("long-context", False, "context"),
+                                  ("cancellation", True, None)):
+            for repeat in range(5):
+                rows.append({"case": kind, "kind": kind, "phase": "warm",
+                             "repeat": repeat, "ok": ok, "seconds": 1.0,
+                             "failure_class": failure})
+        gate = RUN.quality_gate(RUN.summarize(rows))
+        self.assertEqual(gate["status"], "FAIL")
+        self.assertEqual(gate["by_kind"]["classification"]["status"], "FAIL")
+        self.assertEqual(gate["by_kind"]["classification"]["failure_classes"], {"correctness": 5})
+        self.assertEqual(gate["by_kind"]["long-context"]["failure_classes"], {"context": 5})
+        self.assertIn("structured-extraction", gate["accepted_kinds"])
+        self.assertIn("classification", gate["rejected_kinds"])
+        missing = RUN.verify_scheduler_priority_evidence(None)
+        self.assertEqual(missing["status"], "NOT RUN")
+        self.assertIn("backend_run_id", missing["missing_backend_evidence"])
+        evidence = {"backend_run_id": "run-1", "background_request_id": "bg-1",
+                    "interactive_request_id": "ui-1", "background_priority": 1,
+                    "interactive_priority": 10, "background_enqueued_at": 1.0,
+                    "background_admitted_at": 2.0, "interactive_enqueued_at": 3.0,
+                    "interactive_admitted_at": 4.0, "background_completed_at": 9.0,
+                    "interactive_completed_at": 5.0,
+                    "scheduler_decision": "interactive admitted ahead of background"}
+        self.assertEqual(RUN.verify_scheduler_priority_evidence(evidence)["status"], "PASS")
+        bad = dict(evidence, interactive_admitted_at=10.0)
+        self.assertEqual(RUN.verify_scheduler_priority_evidence(bad)["status"], "FAIL")
+        incomplete = dict(evidence); del incomplete["scheduler_decision"]
+        self.assertEqual(RUN.verify_scheduler_priority_evidence(incomplete)["status"], "FAIL")
 
     def test_failure_classification(self):
         self.assertEqual(RUN.classify_failure({"kind": "classification"}),

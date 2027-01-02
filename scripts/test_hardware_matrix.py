@@ -1,0 +1,60 @@
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import hardware_matrix as hm
+
+ONE = "0, GPU-aaa, Example GPU, 550.1, 8.9, 78, 20475\n"
+TWO = ONE + "1, GPU-bbb, Example GPU, 550.1, 8.9, 90, 20475\n"
+
+
+def row(matrix, gate):
+    return next(r for r in matrix["rows"] if r["gate"] == gate)
+
+
+class HardwareMatrixTest(unittest.TestCase):
+    def test_single_gpu_live_shape_and_not_run_gates(self):
+        devices = hm.parse_nvidia_smi(ONE)
+        matrix = hm.build_matrix(devices, host_label="host-a", arch="x86_64",
+                                 container_devices=devices)
+        self.assertEqual(matrix["gpu_count"], 1)
+        self.assertEqual(row(matrix, "gpu_discovery")["status"], "PASS")
+        self.assertEqual(row(matrix, "container_gpu_access")["status"], "PASS")
+        self.assertEqual(row(matrix, "single_gpu_discovery")["status"], "PASS")
+        self.assertEqual(row(matrix, "multi_gpu_discovery")["status"], "NOT RUN")
+        self.assertEqual(row(matrix, "jetson_qualification")["status"], "NOT RUN")
+        self.assertEqual(row(matrix, "spanning_placement")["status"], "NOT RUN")
+
+    def test_multi_gpu_discovery_is_not_placement_proof(self):
+        matrix = hm.build_matrix(hm.parse_nvidia_smi(TWO), arch="x86_64")
+        self.assertEqual(row(matrix, "multi_gpu_discovery")["status"], "PASS")
+        self.assertEqual(row(matrix, "concurrent_agents")["status"], "NOT RUN")
+        self.assertEqual(row(matrix, "spanning_placement")["status"], "NOT RUN")
+        self.assertEqual(row(matrix, "container_gpu_access")["status"], "NOT RUN")
+
+    def test_unknown_identity_fails_closed(self):
+        devices = hm.parse_nvidia_smi("0, [N/A], unknown, [N/A], 8.9, 0, 8192\n")
+        matrix = hm.build_matrix(devices, arch="aarch64")
+        self.assertEqual(row(matrix, "gpu_discovery")["status"], "FAIL")
+        self.assertEqual(row(matrix, "single_gpu_discovery")["status"], "FAIL")
+        self.assertEqual(row(matrix, "jetson_qualification")["status"], "NOT RUN")
+
+    def test_container_uuid_mismatch_fails(self):
+        host = hm.parse_nvidia_smi(ONE)
+        container = hm.parse_nvidia_smi(ONE.replace("GPU-aaa", "GPU-zzz"))
+        matrix = hm.build_matrix(host, container_devices=container)
+        self.assertEqual(row(matrix, "container_gpu_access")["status"], "FAIL")
+
+    def test_invalid_discovery_rejected(self):
+        for text in ("", "0, GPU-a, Name\n", ONE + ONE,
+                     "0, GPU-a, Name, 1, 8.9, 999, 10\n"):
+            with self.assertRaises(ValueError):
+                hm.parse_nvidia_smi(text)
+        matrix = hm.build_matrix(None, discovery_error="nvidia-smi failed")
+        self.assertEqual(row(matrix, "gpu_discovery")["status"], "FAIL")
+        self.assertIn("NOT RUN", hm.render_markdown(matrix))
+
+
+if __name__ == "__main__":
+    unittest.main()

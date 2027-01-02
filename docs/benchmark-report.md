@@ -294,7 +294,16 @@ model-qual-qwen3-coder-20270101.json (sha256
 0a8fdf8de19464e3b29cbe4638f44b337f6c4abf98880a76b704eb073b9ada0a) and
 model-qual-qwen3-coder-rerun-20270101.json (sha256
 0a376d821d30e427b4c617696498dec45c46dae611236f8b293c04b5c6182f4a).
-The corrected prompt set benchmark/prompts.json hashes to sha256
+Harness update, 2027-01-02: the context probe is now varied-content needle
+retrieval over distinct records, replacing repetitive filler, and
+qualification mode fails closed without a predeclared warm p95 latency
+budget. Per-kind quality and latency gates and the scheduler priority
+evidence verifier are in the report JSON. No new live model benchmark was
+run for this harness change, so long-context acceptance and latency
+acceptance for the artifact above remain NOT RUN until a rerun with the
+redesigned probe and a budget declared before that run. Interactive
+scheduler priority remains NOT RUN here without Akho backend journal
+evidence. The corrected prompt set benchmark/prompts.json hashes to sha256
 322f60b023c99d5a244df71c6676a7b63939a6ff3247bf1522cbf76690804807.
 Those retained JSON files predate prompts_sha256 and artifact_sha256
 fields in the harness report config, so their artifact and prompt-set
