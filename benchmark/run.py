@@ -4,7 +4,7 @@
 # streaming TTFT, wall-clock token rates from provider usage, context,
 # cancellation, errors, concurrency queueing, an interactive overlap hook,
 # correctness, repeats with statistics, and host resources when available.
-import argparse, concurrent.futures, csv, ipaddress, json, math, os, pathlib, re, statistics
+import argparse, concurrent.futures, csv, hashlib, ipaddress, json, math, os, pathlib, re, statistics
 import subprocess, threading, time, urllib.error, urllib.parse, urllib.request
 
 def validate_base_url(base_url):
@@ -21,6 +21,16 @@ def validate_base_url(base_url):
     if not (address.is_loopback or address.is_private or address.is_link_local):
         raise ValueError("base URL host must be loopback, private, or link-local; API keys are never sent to public hosts")
     return base_url.rstrip("/")
+
+def file_sha256(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+def validate_artifact_sha256(value):
+    if value is None:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("artifact sha256 must be 64 lowercase hex characters")
+    return value
 
 def validate_args(args):
     ranges = (("repeats", args.repeats, 1, 100), ("concurrency", args.concurrency, 1, 32),
@@ -388,7 +398,8 @@ def main():
     p.add_argument("--timeout", type=float, default=180); p.add_argument("--context-tokens", type=int, default=3500)
     p.add_argument("--cold-first", action="store_true", help="label first case cold, caller unloads model first")
     p.add_argument("--skip-probes", action="store_true")
-    args = p.parse_args(); validate_args(args)
+    p.add_argument("--artifact-sha256", help="sha256 of the exact model artifact under test")
+    args = p.parse_args(); validate_args(args); validate_artifact_sha256(args.artifact_sha256)
     api_key = os.environ.get("BENCHMARK_API_KEY", "")
     cases = json.loads(pathlib.Path(args.prompts).read_text())
     if not isinstance(cases, list) or not cases or any(
@@ -430,7 +441,9 @@ def main():
               "config": {"repeats": args.repeats, "concurrency": args.concurrency,
                          "max_tokens": args.max_tokens, "temperature": args.temperature,
                          "timeout_seconds": args.timeout, "context_tokens": args.context_tokens,
-                         "cold_first": args.cold_first, "prompts": args.prompts},
+                         "cold_first": args.cold_first, "prompts": args.prompts,
+                         "prompts_sha256": file_sha256(args.prompts),
+                         "artifact_sha256": validate_artifact_sha256(args.artifact_sha256)},
               "resources_before": resources_before, "resources_after": resource_snapshot(),
               "summary": summarize(rows), "probes": probes, "rows": rows}
     pathlib.Path(args.out).write_text(json.dumps(report, indent=2) + "\n")

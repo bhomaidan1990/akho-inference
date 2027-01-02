@@ -290,8 +290,17 @@ predeclared budget. Jetson Thor live qualification NOT RUN, deferred,
 the host is down. Live multi-GPU qualification NOT RUN, ai-pc and
 Alienware are single-GPU hosts. Evidence JSON and CSV for both runs
 are retained on ai-pc next to the checkout as
-model-qual-qwen3-coder-20270101.json and
-model-qual-qwen3-coder-rerun-20270101.json. No model download was
+model-qual-qwen3-coder-20270101.json (sha256
+0a8fdf8de19464e3b29cbe4638f44b337f6c4abf98880a76b704eb073b9ada0a) and
+model-qual-qwen3-coder-rerun-20270101.json (sha256
+0a376d821d30e427b4c617696498dec45c46dae611236f8b293c04b5c6182f4a).
+The corrected prompt set benchmark/prompts.json hashes to sha256
+322f60b023c99d5a244df71c6676a7b63939a6ff3247bf1522cbf76690804807.
+Those retained JSON files predate prompts_sha256 and artifact_sha256
+fields in the harness report config, so their artifact and prompt-set
+identity is anchored by the hashes recorded here. New runs record both
+hashes in the report config, with the artifact hash supplied through
+--artifact-sha256 and validated as 64 lowercase hex characters. No model download was
 needed. If this artifact is ever absent, pull the same GGUF,
 hf.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF tag UD-Q3_K_XL, about
 13.8 GB, and requalify before use.

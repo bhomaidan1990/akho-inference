@@ -1,4 +1,4 @@
-import argparse, importlib.util, json, pathlib, tempfile, threading, time, unittest, urllib.error
+import argparse, hashlib, importlib.util, json, pathlib, tempfile, threading, time, unittest, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPEC = importlib.util.spec_from_file_location("benchmark_run", pathlib.Path(__file__).with_name("run.py"))
@@ -107,6 +107,16 @@ class BenchmarkTest(unittest.TestCase):
         self.assertTrue(RUN.check(prompts["summarize-errors"],
             "The deployment failed due to a full disk, but the build and "
             "tests were successful."))
+
+    def test_evidence_hashes_recorded(self):
+        prompts = pathlib.Path(__file__).parent / "prompts.json"
+        self.assertEqual(RUN.file_sha256(prompts),
+                         hashlib.sha256(prompts.read_bytes()).hexdigest())
+        self.assertEqual(RUN.validate_artifact_sha256("a" * 64), "a" * 64)
+        self.assertIsNone(RUN.validate_artifact_sha256(None))
+        for bad in ("xyz", "A" * 64, "a" * 63):
+            with self.assertRaises(ValueError):
+                RUN.validate_artifact_sha256(bad)
 
     def test_mock_endpoint_probes(self):
         result = RUN.call(self.base, "mock-model", "test-key", "classify")
