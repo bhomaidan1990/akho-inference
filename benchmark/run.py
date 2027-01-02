@@ -508,7 +508,7 @@ def quality_gate(summary, threshold=0.8):
         valid = (isinstance(rate, (int, float)) and not isinstance(rate, bool)
                  and math.isfinite(rate) and 0 <= rate <= 1
                  and isinstance(total, int) and not isinstance(total, bool) and total > 0
-                 and isinstance(group.get("passed", 0), int)
+                 and isinstance(group.get("passed", 0), int) and not isinstance(group.get("passed", 0), bool)
                  and 0 <= group.get("passed", 0) <= total)
         passed = valid and rate >= threshold
         by_kind[kind] = {"status": "PASS" if passed else "FAIL", "success_rate": rate,

@@ -304,6 +304,8 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(gate["by_kind"]["long-context"]["failure_classes"], {"context": 5})
         self.assertIn("structured-extraction", gate["accepted_kinds"])
         self.assertIn("classification", gate["rejected_kinds"])
+        malformed = {"overall": {"success_rate": 1.0}, "by_kind": {"classification": {"success_rate": 1.0, "passed": True, "total": 1}}}
+        self.assertEqual(RUN.quality_gate(malformed)["status"], "FAIL")
         missing = RUN.verify_scheduler_priority_evidence(None)
         self.assertEqual(missing["status"], "NOT RUN")
         self.assertIn("backend_run_id", missing["missing_backend_evidence"])
