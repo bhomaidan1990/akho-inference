@@ -35,8 +35,10 @@ class Handler(BaseHTTPRequestHandler):
                 event = {"choices": [{"delta": {"content": part}}]}
                 self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n"); return
+        prompt_tokens = max(10, len(prompt.split()))
         data = json.dumps({"choices": [{"message": {"content": text}}],
-                           "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}}).encode()
+                           "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2,
+                                     "total_tokens": prompt_tokens + 2}}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
 
@@ -225,9 +227,17 @@ class BenchmarkTest(unittest.TestCase):
             self.assertTrue(report["qualification_evidence"])
             self.assertEqual(report["config"]["artifact_sha256"], "b" * 64)
             self.assertEqual(report["config"]["warm_p95_latency_budget_seconds"], 5.0)
-            self.assertEqual(report["gates"]["latency"]["status"], "PASS")
+            self.assertEqual(report["gates"]["latency"]["status"], "NOT RUN")
             self.assertEqual(report["gates"]["scheduler_priority"]["status"], "NOT RUN")
             self.assertFalse(report["gates"]["scheduler_priority"]["proves_scheduler_priority"])
+            matrix = report["gates"]["evidence_matrix"]
+            self.assertEqual(matrix["status"], "NOT RUN")
+            self.assertFalse(matrix["accepted_for_unattended_delegation"])
+            self.assertFalse(report["accepted_for_unattended_delegation"])
+            rows = {row["gate"]: row["status"] for row in matrix["rows"]}
+            self.assertEqual(rows["varied_context_probe"], "NOT RUN")
+            self.assertEqual(rows["prompt_repeats"], "NOT RUN")
+            self.assertEqual(rows["server_side_stop"], "NOT RUN")
 
     def test_varied_context_probe_generation(self):
         prompt, needle, meta = RUN.context_prompt(4000)
@@ -243,8 +253,16 @@ class BenchmarkTest(unittest.TestCase):
         self.assertLess(max(words.count(w) for w in set(words)) / len(words), 0.08)
         result = RUN.context_probe(self.base, "mock-model", "test-key", 500)
         self.assertTrue(result["ok"]); self.assertEqual(result["status"], "PASS")
+        seeded, seeded_needle, seeded_meta = RUN.context_prompt(4000, seed="rerun-2027-01-02")
+        self.assertNotEqual((seeded, seeded_needle), (prompt, needle))
+        self.assertEqual(seeded_meta["seed"], "rerun-2027-01-02")
+        self.assertEqual(len(seeded_meta["prompt_sha256"]), 64)
+        self.assertGreaterEqual(seeded_meta["needle_record_ratio"], 0.2)
+        self.assertLessEqual(seeded_meta["needle_record_ratio"], 0.9)
         with self.assertRaises(ValueError):
             RUN.context_prompt(10)
+        with self.assertRaises(ValueError):
+            RUN.context_prompt(4000, seed="")
 
     def test_latency_budget_fail_closed_and_gate(self):
         base = dict(base_url=self.base, repeats=1, concurrency=1, max_tokens=32,
@@ -257,12 +275,17 @@ class BenchmarkTest(unittest.TestCase):
                 RUN.validate_latency_budget(bad, required=True)
         RUN.validate_args(argparse.Namespace(
             **{**base, "mode": "exploratory", "artifact_sha256": None}))
-        summary = {"warm": {"seconds": {"p95": 2.0, "median": 1.0, "max": 3.0}}}
+        summary = {"warm": {"seconds": {"count": 24, "p95": 2.0, "median": 1.0, "max": 3.0}}}
         self.assertEqual(RUN.evaluate_latency_budget(summary, 2.0)["status"], "PASS")
         failed = RUN.evaluate_latency_budget(summary, 1.0)
         self.assertEqual((failed["status"], failed["failure_class"]), ("FAIL", "timeout"))
         self.assertEqual(RUN.evaluate_latency_budget(summary, None)["status"], "NOT RUN")
         self.assertEqual(RUN.evaluate_latency_budget({"warm": {"seconds": {}}}, 2.0)["status"], "NOT RUN")
+        for bad_p95 in (-1, True, float("nan"), "2"):
+            bad = {"warm": {"seconds": {"count": 24, "p95": bad_p95, "median": 1.0, "max": 3.0}}}
+            self.assertEqual(RUN.evaluate_latency_budget(bad, 2.0)["status"], "NOT RUN")
+        thin = {"warm": {"seconds": {"count": 1, "p95": 0.1, "median": 0.1, "max": 0.1}}}
+        self.assertEqual(RUN.evaluate_latency_budget(thin, 2.0)["status"], "NOT RUN")
 
     def test_quality_gate_per_kind_and_scheduler_evidence(self):
         rows = []
@@ -287,11 +310,17 @@ class BenchmarkTest(unittest.TestCase):
         evidence = {"backend_run_id": "run-1", "background_request_id": "bg-1",
                     "interactive_request_id": "ui-1", "background_priority": 1,
                     "interactive_priority": 10, "background_enqueued_at": 1.0,
-                    "background_admitted_at": 2.0, "interactive_enqueued_at": 3.0,
+                    "background_admitted_at": 6.0, "interactive_enqueued_at": 3.0,
                     "interactive_admitted_at": 4.0, "background_completed_at": 9.0,
                     "interactive_completed_at": 5.0,
-                    "scheduler_decision": "interactive admitted ahead of background"}
-        self.assertEqual(RUN.verify_scheduler_priority_evidence(evidence)["status"], "PASS")
+                    "scheduler_decision": "interactive admitted ahead of queued background"}
+        verified = RUN.verify_scheduler_priority_evidence(evidence)
+        self.assertEqual((verified["status"], verified["pattern"]), ("PASS", "queue_jump"))
+        overlap = dict(evidence, background_admitted_at=2.0)
+        self.assertEqual(RUN.verify_scheduler_priority_evidence(overlap)["status"], "FAIL")
+        preempted = dict(overlap, background_preempted_at=3.5, background_resumed_at=5.5)
+        verified = RUN.verify_scheduler_priority_evidence(preempted)
+        self.assertEqual((verified["status"], verified["pattern"]), ("PASS", "preemption"))
         bad = dict(evidence, interactive_admitted_at=10.0)
         self.assertEqual(RUN.verify_scheduler_priority_evidence(bad)["status"], "FAIL")
         incomplete = dict(evidence); del incomplete["scheduler_decision"]
