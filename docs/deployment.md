@@ -174,6 +174,18 @@ mismatched device identity fails closed.
 | Jetson Thor, jetson-gym-cell | NOT RUN, one bounded TCP check through the Tailscale proxy timed out on 2027-01-01, no retry loop | NOT RUN | NOT RUN | NOT RUN | NOT RUN | NOT RUN |
 | Live multi-GPU host | NOT RUN, no multi-GPU host available in this run | NOT RUN | NOT RUN | NOT RUN | NOT RUN, mock per-device scheduling tests are not live proof | NOT RUN |
 
+Matrix tooling: scripts/hardware_matrix.py discovers GPU count, index, UUID,
+name, driver, compute capability and memory generically from nvidia-smi,
+fails closed on unknown identity, compares container GPU UUIDs when a
+locally present container image is declared (it never pulls), and emits
+PASS, FAIL, or NOT RUN rows. Discovery rows never prove LlamaRack device
+listing, inference, streaming, cancellation, unload and reload, concurrent
+agents, spanning placement, or Jetson qualification; those rows stay
+NOT RUN until their own live evidence exists. Rechecked on ai-pc
+2027-01-02 with this tooling: x86_64, 1 GPU discovered live, container GPU
+access PASS with matching UUID, multi-GPU NOT RUN, Jetson NOT RUN. That
+recheck is discovery and container evidence only, not a new inference run.
+
 Jetson gate, all required on the Jetson itself before any PASS claim:
 live architecture and memory model discovery (unified memory recorded as
 discovered, not assumed to behave like discrete VRAM), driver and container

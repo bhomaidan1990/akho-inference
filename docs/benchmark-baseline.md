@@ -87,10 +87,11 @@ Evidence required for every qualification run:
   correctness and format checks. Report repeatable prompts per kind; a
   kind with any non-repeatable prompt cannot be claimed above its measured
   per-kind rate.
-- Context probe: a probe near the configured context, with the reserve for
-  output stated before the run, must return a correct answer, not merely
-  serve the tokens. Serving tokens with a wrong answer is FAIL for
-  long-context delegated tasks at that context.
+- Context probe: a varied-content needle probe near the configured context,
+  with the reserve for output stated before the run, must retrieve the exact
+  marker buried in distinct records, not merely serve the tokens. Repetitive
+  single-word filler is not a valid probe. Serving tokens with a wrong answer
+  is FAIL for long-context delegated tasks at that context.
 - Streaming: first non-empty content delta, content and empty chunk counts,
   malformed event count, and a terminal done marker are recorded. Missing
   terminal marker or malformed events is FAIL.
@@ -105,10 +106,12 @@ Evidence required for every qualification run:
   time to first content, token rates from provider counters where available
   (wall-clock rates labeled estimates), and RAM and per-device VRAM before,
   during, and after are recorded, with no out-of-memory event. Latency
-  acceptance additionally requires a budget declared before the run for
-  that deployment; without a predeclared budget, latency acceptance is
-  NOT RUN even when the numbers are recorded. No universal latency number
-  is hardcoded here.
+  acceptance additionally requires a predeclared budget declared before the run for
+  that deployment. The harness fails closed: qualification mode requires
+  --warm-p95-latency-budget-seconds, validated as a finite positive number
+  before any request, and the report gates observed warm p95 against it as
+  PASS or FAIL. Exploratory runs without a budget record latency acceptance
+  as NOT RUN. No universal latency number is hardcoded here.
 - Failure classification: every failed row carries a structured
   failure_class, one of correctness, format, context, cancellation,
   timeout, resource, or harness, in both the JSON report rows and the CSV
@@ -118,6 +121,14 @@ Evidence required for every qualification run:
 - Artifact comparison: different artifacts, for example instruct versus
   thinking variants of one family, must not be presented as a pure runtime
   verdict. State every artifact difference next to the comparison.
+
+- Interactive scheduling priority: the endpoint overlap hook does not prove
+  Akho scheduler priority. Scheduler priority is PASS only with backend
+  journal evidence supplied through --scheduler-priority-evidence, carrying
+  backend run and request identity, background and interactive priorities,
+  enqueue, admission and completion order, and the scheduler decision.
+  Without that backend evidence the gate is NOT RUN and the missing fields
+  are named in the report. Incomplete or out-of-order evidence is FAIL.
 
 Acceptance rule: a model is accepted for unattended bounded delegation only
 for kinds meeting every threshold above, and only when streaming,
